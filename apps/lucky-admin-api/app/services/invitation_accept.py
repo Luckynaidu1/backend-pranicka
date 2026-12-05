@@ -1,0 +1,1 @@
+from app.platform.invitations.accept import *  # noqa: F403

@@ -1,0 +1,1 @@
+from app.platform.identity.auth.service import *  # noqa: F403

@@ -1,0 +1,1 @@
+"""Shared platform capabilities (identity, tenancy, administration, invitations)."""

@@ -1,0 +1,362 @@
+"""Multi-room advance reservations (parent booking + per-room allocations)."""
+from __future__ import annotations
+
+import uuid
+from datetime import date, datetime, timezone
+from typing import Any, Mapping, Optional
+
+from sqlalchemy import and_, select, text
+from sqlalchemy.orm import Session
+
+from app.db.models.hotel import (
+    HotelBooking,
+    HotelGuest,
+    HotelPayment,
+    HotelProperty,
+    HotelReservation,
+    HotelRoom,
+    HotelRoomCategory,
+)
+from app.domains.hotel.services.errors import HotelConflictError, HotelNotFoundError, HotelValidationError
+from app.domains.hotel.services.id_proof import validate_guest_id_proof_document
+from app.domains.hotel.services.operations import (
+    ACTIVE_BOOKING,
+    BOOKABLE_ROOM,
+    _iso_date,
+    _money,
+    _nights,
+    _resolve_guest,
+    _resolve_room,
+    new_external_id,
+    upsert_hotel_guest,
+    _map_guest,
+)
+
+# Applied when property has no dedicated tax configuration (matches single-room booking surcharge logic).
+_EXTRA_GUEST_RATE = 0.05
+
+
+def _line_subtotal(room: HotelRoom, nights: int, guests_count: int) -> float:
+    mult = 1.0 + _EXTRA_GUEST_RATE if guests_count > 1 else 1.0
+    return round(_money(room.base_price) * nights * mult, 2)
+
+
+def _room_has_overlap(
+    db: Session,
+    property_id: uuid.UUID,
+    room_id: uuid.UUID,
+    check_in: date,
+    check_out: date,
+) -> bool:
+    hit = db.scalars(
+        select(HotelBooking.id).where(
+            and_(
+                HotelBooking.property_id == property_id,
+                HotelBooking.room_id == room_id,
+                HotelBooking.status.in_(ACTIVE_BOOKING),
+                HotelBooking.check_in < check_out,
+                HotelBooking.check_out > check_in,
+            )
+        )
+    ).first()
+    return hit is not None
+
+
+def _guest_from_body(
+    db: Session,
+    property: HotelProperty,
+    guest_body: Mapping[str, Any],
+    *,
+    require_id_document: bool = False,
+) -> HotelGuest:
+    validate_guest_id_proof_document(guest_body, required=require_id_document)
+    saved = upsert_hotel_guest(db, property, dict(guest_body))
+    guest = _resolve_guest(db, property.id, saved["id"])
+    if not guest:
+        raise HotelNotFoundError("Guest not found after save")
+    return guest
+
+
+def list_room_availability(
+    db: Session,
+    property: HotelProperty,
+    check_in: str,
+    check_out: str,
+    *,
+    category_id: Optional[str] = None,
+    floor: Optional[int] = None,
+    q: Optional[str] = None,
+) -> dict:
+    if str(check_out) <= str(check_in):
+        raise HotelValidationError("checkOut must be after checkIn")
+    check_in_date = date.fromisoformat(str(check_in)[:10])
+    check_out_date = date.fromisoformat(str(check_out)[:10])
+    if check_in_date < date.today():
+        raise HotelValidationError("checkIn cannot be in the past")
+
+    nights = _nights(check_in, check_out)
+    rooms = db.scalars(select(HotelRoom).where(HotelRoom.property_id == property.id).order_by(HotelRoom.floor, HotelRoom.number)).all()
+    categories = {
+        c.id: c
+        for c in db.scalars(select(HotelRoomCategory).where(HotelRoomCategory.property_id == property.id)).all()
+    }
+    cat_by_ext = {c.external_id: c for c in categories.values()}
+
+    rows: list[dict] = []
+    for room in rooms:
+        category = categories.get(room.category_id)
+        if category_id and category and category.external_id != category_id:
+            continue
+        if floor is not None and room.floor != floor:
+            continue
+        label = (room.number or "").lower()
+        cat_name = (category.name if category else "").lower()
+        if q:
+            needle = q.lower().strip()
+            if needle not in label and needle not in cat_name:
+                continue
+
+        overlap = _room_has_overlap(db, property.id, room.id, check_in_date, check_out_date)
+        physical_ok = room.status in BOOKABLE_ROOM or room.status == "reserved"
+        available = physical_ok and not overlap
+        status_reason = None
+        if overlap:
+            status_reason = "booked"
+        elif room.status not in BOOKABLE_ROOM and room.status != "reserved":
+            status_reason = room.status
+
+        rows.append(
+            {
+                "id": room.external_id,
+                "number": room.number,
+                "floor": room.floor,
+                "categoryId": category.external_id if category else "",
+                "categoryName": category.name if category else "",
+                "maxGuests": category.max_guests if category else 2,
+                "basePrice": _money(room.base_price),
+                "pricePerNight": _money(room.base_price),
+                "nights": nights,
+                "lineSubtotal": _line_subtotal(room, nights, 1),
+                "facilities": room.facilities if isinstance(room.facilities, list) else [],
+                "roomStatus": room.status,
+                "available": available,
+                "unavailableReason": status_reason,
+            }
+        )
+    return {
+        "checkIn": _iso_date(check_in_date),
+        "checkOut": _iso_date(check_out_date),
+        "nights": nights,
+        "rooms": rows,
+    }
+
+
+def _map_reservation(
+    db: Session,
+    property: HotelProperty,
+    reservation: HotelReservation,
+    allocations: list[HotelBooking],
+) -> dict:
+    guest_by_id = {g.id: g for g in db.scalars(select(HotelGuest).where(HotelGuest.property_id == property.id)).all()}
+    room_by_id = {r.id: r for r in db.scalars(select(HotelRoom).where(HotelRoom.property_id == property.id)).all()}
+    primary = guest_by_id.get(reservation.primary_guest_id)
+
+    room_lines = []
+    for b in allocations:
+        guest = guest_by_id.get(b.guest_id)
+        room = room_by_id.get(b.room_id)
+        room_lines.append(
+            {
+                "bookingId": b.external_id,
+                "roomId": room.external_id if room else str(b.room_id),
+                "roomNumber": room.number if room else "",
+                "guestId": guest.external_id if guest else str(b.guest_id),
+                "guestName": guest.full_name if guest else "",
+                "guestsCount": b.guests_count,
+                "adults": b.adults_count if b.adults_count is not None else b.guests_count,
+                "children": b.children_count or 0,
+                "status": b.status,
+                "totalAmount": _money(b.total_amount),
+                "specialRequests": b.special_requests,
+            }
+        )
+
+    return {
+        "id": reservation.external_id,
+        "hotelId": property.external_id,
+        "primaryGuestId": primary.external_id if primary else str(reservation.primary_guest_id),
+        "primaryGuestName": primary.full_name if primary else "",
+        "primaryGuest": _map_guest(primary, property.external_id) if primary else None,
+        "checkIn": _iso_date(reservation.check_in),
+        "checkOut": _iso_date(reservation.check_out),
+        "nights": reservation.nights,
+        "status": reservation.status,
+        "source": reservation.source,
+        "bookingDate": _iso_date(reservation.booking_date),
+        "subtotalAmount": _money(reservation.subtotal_amount),
+        "discountAmount": _money(reservation.discount_amount),
+        "taxAmount": _money(reservation.tax_amount),
+        "totalAmount": _money(reservation.total_amount),
+        "advancePaid": _money(reservation.advance_paid),
+        "paymentReference": reservation.payment_reference,
+        "paymentNotes": reservation.payment_notes,
+        "rooms": room_lines,
+    }
+
+
+def get_hotel_reservation(db: Session, property: HotelProperty, reservation_external: str) -> Optional[dict]:
+    reservation = db.scalars(
+        select(HotelReservation).where(
+            and_(HotelReservation.property_id == property.id, HotelReservation.external_id == reservation_external)
+        )
+    ).first()
+    if not reservation:
+        return None
+    allocations = db.scalars(
+        select(HotelBooking).where(HotelBooking.reservation_id == reservation.id).order_by(HotelBooking.external_id)
+    ).all()
+    return _map_reservation(db, property, reservation, list(allocations))
+
+
+def create_hotel_reservation(db: Session, property: HotelProperty, body: Mapping[str, Any]) -> dict:
+    check_in = str(body["checkIn"])[:10]
+    check_out = str(body["checkOut"])[:10]
+    if check_out <= check_in:
+        raise HotelValidationError("checkOut must be after checkIn")
+    check_in_date = date.fromisoformat(check_in)
+    check_out_date = date.fromisoformat(check_out)
+    if check_in_date < date.today():
+        raise HotelValidationError("checkIn cannot be in the past")
+
+    room_lines = body.get("rooms") or []
+    if not room_lines:
+        raise HotelValidationError("Select at least one room")
+
+    room_ids = [str(line["roomId"]) for line in room_lines]
+    if len(room_ids) != len(set(room_ids)):
+        raise HotelValidationError("Duplicate room in selection")
+
+    nights = _nights(check_in, check_out)
+    today = date.today()
+    discount = max(0.0, float(body.get("discountAmount") or 0))
+    advance = max(0.0, float(body.get("advancePaid") or 0))
+    tax_amount = max(0.0, float(body.get("taxAmount") or 0))
+    status = str(body.get("status") or "confirmed")
+    source = str(body.get("source") or "walk_in")
+
+    primary_guest_body = body.get("primaryGuest")
+    if not primary_guest_body or not str(primary_guest_body.get("fullName", "")).strip():
+        raise HotelValidationError("Primary guest details are required")
+
+    use_primary_all = bool(body.get("usePrimaryGuestForAllRooms", True))
+
+    db.execute(text("SELECT pg_advisory_xact_lock(hashtext(:pid))"), {"pid": f"res:{property.id}"})
+
+    primary_guest = _guest_from_body(db, property, primary_guest_body, require_id_document=True)
+
+    resolved_rooms: list[tuple[Mapping[str, Any], HotelRoom, HotelRoomCategory | None]] = []
+    subtotal = 0.0
+    for line in room_lines:
+        room = _resolve_room(db, property.id, str(line["roomId"]))
+        if not room:
+            raise HotelNotFoundError(f"Room not found: {line['roomId']}")
+        category = db.get(HotelRoomCategory, room.category_id)
+        adults = int(line.get("adults") or line.get("guestsCount") or 1)
+        children = int(line.get("children") or 0)
+        guests_count = adults + children
+        if guests_count < 1:
+            raise HotelValidationError("Each room needs at least one guest")
+        if category and guests_count > category.max_guests:
+            raise HotelValidationError(
+                f"Room {room.number} allows at most {category.max_guests} guests (requested {guests_count})"
+            )
+        if _room_has_overlap(db, property.id, room.id, check_in_date, check_out_date):
+            raise HotelConflictError(f"Room {room.number} is no longer available for these dates")
+        if room.status not in BOOKABLE_ROOM and room.status != "reserved":
+            raise HotelConflictError(f"Room {room.number} is not bookable (status: {room.status})")
+        line_total = _line_subtotal(room, nights, guests_count)
+        subtotal += line_total
+        resolved_rooms.append((line, room, category))
+
+    subtotal = round(subtotal, 2)
+    if discount > subtotal:
+        raise HotelValidationError("Discount cannot exceed subtotal")
+    total = round(subtotal - discount + tax_amount, 2)
+    if advance > total + 0.009:
+        raise HotelValidationError("Advance paid cannot exceed total amount")
+
+    reservation = HotelReservation(
+        property_id=property.id,
+        external_id=new_external_id("res"),
+        primary_guest_id=primary_guest.id,
+        check_in=check_in_date,
+        check_out=check_out_date,
+        nights=nights,
+        status=status,
+        source=source,
+        booking_date=today,
+        subtotal_amount=str(subtotal),
+        discount_amount=str(discount),
+        tax_amount=str(tax_amount),
+        total_amount=str(total),
+        advance_paid=str(advance),
+        payment_reference=body.get("paymentReference"),
+        payment_notes=body.get("paymentNotes"),
+    )
+    db.add(reservation)
+    db.flush()
+
+    allocation_rows: list[HotelBooking] = []
+    for line, room, _category in resolved_rooms:
+        adults = int(line.get("adults") or line.get("guestsCount") or 1)
+        children = int(line.get("children") or 0)
+        guests_count = adults + children
+        guest_body = line.get("guest")
+        if guest_body and str(guest_body.get("fullName", "")).strip():
+            room_guest = _guest_from_body(db, property, guest_body, require_id_document=True)
+        elif use_primary_all:
+            room_guest = primary_guest
+        else:
+            raise HotelValidationError(f"Guest details required for room {room.number}")
+
+        line_total = _line_subtotal(room, nights, guests_count)
+        booking = HotelBooking(
+            property_id=property.id,
+            external_id=new_external_id("b"),
+            reservation_id=reservation.id,
+            guest_id=room_guest.id,
+            room_id=room.id,
+            check_in=check_in_date,
+            check_out=check_out_date,
+            guests_count=guests_count,
+            adults_count=adults,
+            children_count=children,
+            status=status,
+            advance_paid="0",
+            total_amount=str(line_total),
+            special_requests=line.get("specialRequests"),
+            created_at=today,
+        )
+        db.add(booking)
+        allocation_rows.append(booking)
+
+    db.flush()
+
+    payment_method = body.get("paymentMethod")
+    if advance > 0 and payment_method in ("cash", "card", "upi"):
+        leader = allocation_rows[0]
+        db.add(
+            HotelPayment(
+                property_id=property.id,
+                external_id=new_external_id("p"),
+                booking_id=leader.id,
+                amount=str(advance),
+                method=payment_method,
+                paid_at=today,
+                note=body.get("paymentNotes") or f"Advance for reservation {reservation.external_id}",
+            )
+        )
+
+    db.commit()
+    db.refresh(reservation)
+    return _map_reservation(db, property, reservation, allocation_rows)

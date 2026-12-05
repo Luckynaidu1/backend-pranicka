@@ -1,0 +1,19 @@
+-- Run once as a superuser on the `platform` database connection (Docker user: platform).
+-- Grants Lucky Admin role access to the unified `platform` database.
+
+DO $$
+BEGIN
+  IF NOT EXISTS (SELECT FROM pg_catalog.pg_roles WHERE rolname = 'PRANICKA') THEN
+    CREATE ROLE "PRANICKA" LOGIN PASSWORD 'Lucky@7799';
+  ELSE
+    ALTER ROLE "PRANICKA" WITH PASSWORD 'Lucky@7799';
+  END IF;
+END
+$$;
+
+GRANT ALL PRIVILEGES ON DATABASE platform TO "PRANICKA";
+GRANT ALL ON SCHEMA public TO "PRANICKA";
+GRANT ALL ON ALL TABLES IN SCHEMA public TO "PRANICKA";
+GRANT ALL ON ALL SEQUENCES IN SCHEMA public TO "PRANICKA";
+ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT ALL ON TABLES TO "PRANICKA";
+ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT ALL ON SEQUENCES TO "PRANICKA";

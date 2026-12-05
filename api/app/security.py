@@ -1,0 +1,1 @@
+from app.infrastructure.security.admin_auth import *  # noqa: F403

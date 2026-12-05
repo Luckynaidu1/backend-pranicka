@@ -1,0 +1,12 @@
+node_modules
+dist
+.turbo
+.env
+.env.local
+.env.*.local
+!.env.example
+*.tsbuildinfo
+.DS_Store
+api/var/
+.whatsapp-auth/
+whatsapp-bridge/node_modules/

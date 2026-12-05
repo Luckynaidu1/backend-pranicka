@@ -1,0 +1,81 @@
+from __future__ import annotations
+
+from typing import Any
+
+from app.infrastructure.storage.s3 import resolve_document_url_for_client
+
+
+def _guest_id_proof_view_url(guest: dict) -> str | None:
+    """HTTPS presign for the screen payload; omit huge data: URLs."""
+    raw = guest.get("idProofDocumentDataUrl")
+    if not raw or not isinstance(raw, str):
+        return None
+    if raw.startswith("data:"):
+        return None
+    if raw.startswith("s3://"):
+        try:
+            resolved = resolve_document_url_for_client(raw)
+            if resolved and not resolved.startswith("s3://") and not resolved.startswith("data:"):
+                return resolved
+        except Exception:
+            return None
+        return None
+    return raw
+
+
+def _map_bookings_screen_guest(guest: dict) -> dict:
+    view_url = _guest_id_proof_view_url(guest)
+    name = guest.get("idProofDocumentName")
+    mime = guest.get("idProofDocumentMimeType")
+    has_doc = bool(name or view_url or guest.get("idProofDocumentDataUrl"))
+
+    row: dict[str, Any] = {
+        "id": guest["id"],
+        "hotelId": guest["hotelId"],
+        "fullName": guest["fullName"],
+        "phone": guest.get("phone") or "",
+        "email": guest.get("email") or "",
+        "idProofType": guest.get("idProofType") or "",
+        "idProofNumber": guest.get("idProofNumber") or "",
+    }
+    if has_doc:
+        row["hasIdProofDocument"] = True
+        if name:
+            row["idProofDocumentName"] = name
+        if mime:
+            row["idProofDocumentMimeType"] = mime
+        if view_url:
+            row["idProofDocumentViewUrl"] = view_url
+    return row
+
+
+def _map_bookings_screen_room(room: dict) -> dict:
+    return {
+        "id": room["id"],
+        "hotelId": room["hotelId"],
+        "number": room["number"],
+        "floor": room["floor"],
+    }
+
+
+def build_reception_bookings_screen_body(meta: dict, snapshot: dict) -> dict:
+    bookings = snapshot["bookings"]
+    guest_ids = {b["guestId"] for b in bookings}
+    room_ids = {b["roomId"] for b in bookings}
+    booking_ids = {b["id"] for b in bookings}
+
+    guests_by_id = {g["id"]: g for g in snapshot["guests"]}
+    rooms_by_id = {r["id"]: r for r in snapshot["rooms"]}
+
+    guests = [_map_bookings_screen_guest(guests_by_id[gid]) for gid in sorted(guest_ids) if gid in guests_by_id]
+    rooms = [_map_bookings_screen_room(rooms_by_id[rid]) for rid in sorted(room_ids) if rid in rooms_by_id]
+    payments = [p for p in snapshot.get("payments", []) if p.get("bookingId") in booking_ids]
+
+    return {
+        "meta": meta,
+        "property": snapshot["property"],
+        "rooms": rooms,
+        "guests": guests,
+        "bookings": bookings,
+        "payments": payments,
+    }

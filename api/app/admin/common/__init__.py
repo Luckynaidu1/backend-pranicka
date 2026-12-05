@@ -1,0 +1,1 @@
+"""Admin shared DTO helpers."""

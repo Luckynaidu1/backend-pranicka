@@ -1,0 +1,1 @@
+"""Pytest configuration (expand per `tests/{admin,hotel,...}`)."""

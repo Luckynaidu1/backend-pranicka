@@ -1,0 +1,1 @@
+"""Hotel persistence — ORM access via operations layer until repositories are split."""

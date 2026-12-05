@@ -1,0 +1,1 @@
+"""Hotel vertical (Hospixo `domains/*` pattern)."""

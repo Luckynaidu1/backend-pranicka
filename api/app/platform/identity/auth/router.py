@@ -1,0 +1,106 @@
+from __future__ import annotations
+
+from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
+from sqlalchemy.orm import Session
+
+from app.core.config import Settings, get_settings
+from app.core.database import get_db
+from app.platform.identity.auth.schemas import (
+    AuthResponse,
+    LoginRequest,
+    LogoutRequest,
+    RefreshRequest,
+    RegisterRequest,
+)
+from app.platform.identity.auth.service import (
+    AuthAmbiguousLoginError,
+    AuthConflictError,
+    login_user,
+    refresh_cookie_name,
+    register_user,
+    revoke_refresh_token,
+    rotate_refresh_token,
+)
+
+router = APIRouter(prefix="/auth", tags=["platform-auth"])
+
+
+def _cookie_options(settings: Settings) -> dict:
+    return {
+        "httponly": True,
+        "secure": settings.COOKIE_SECURE,
+        "samesite": settings.COOKIE_SAME_SITE,
+        "path": "/",
+        "max_age": settings.JWT_REFRESH_TTL_SECONDS,
+    }
+
+
+@router.post("/register", response_model=AuthResponse, status_code=status.HTTP_201_CREATED)
+def register(
+    body: RegisterRequest,
+    request: Request,
+    response: Response,
+    db: Session = Depends(get_db),
+    settings: Settings = Depends(get_settings),
+):
+    try:
+        register_user(db, settings, body)
+    except AuthConflictError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    login = LoginRequest(
+        email=body.email,
+        password=body.password,
+        product=body.product,
+        organizationName=body.organizationName,
+    )
+    data = login_user(db, settings, login, request)
+    response.set_cookie(refresh_cookie_name(), data.pop("refreshToken"), **_cookie_options(settings))
+    return AuthResponse(**data)
+
+
+@router.post("/login", response_model=AuthResponse)
+def login(
+    body: LoginRequest,
+    request: Request,
+    response: Response,
+    db: Session = Depends(get_db),
+    settings: Settings = Depends(get_settings),
+):
+    try:
+        data = login_user(db, settings, body, request)
+    except AuthAmbiguousLoginError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    response.set_cookie(refresh_cookie_name(), data.pop("refreshToken"), **_cookie_options(settings))
+    return AuthResponse(**data)
+
+
+@router.post("/refresh")
+def refresh(
+    body: RefreshRequest,
+    request: Request,
+    response: Response,
+    db: Session = Depends(get_db),
+    settings: Settings = Depends(get_settings),
+):
+    raw = request.cookies.get(refresh_cookie_name())
+    if not raw:
+        raise HTTPException(status_code=401, detail="Missing refresh cookie")
+    rotated = rotate_refresh_token(db, settings, raw, request, body.product)
+    response.set_cookie(refresh_cookie_name(), rotated.pop("refreshToken"), **_cookie_options(settings))
+    return {"accessToken": rotated["accessToken"], "expiresIn": settings.JWT_ACCESS_TTL_SECONDS}
+
+
+@router.post("/logout")
+def logout(
+    body: LogoutRequest,
+    request: Request,
+    response: Response,
+    db: Session = Depends(get_db),
+    settings: Settings = Depends(get_settings),
+):
+    raw = request.cookies.get(refresh_cookie_name())
+    if raw:
+        revoke_refresh_token(db, settings, raw, body.product)
+    response.delete_cookie(refresh_cookie_name(), path="/")
+    return {"ok": True}

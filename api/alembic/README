@@ -1,0 +1,10 @@
+Admin CRM migrations (Alembic). Hotel and platform IAM DDL: SQLAlchemy models plus historical SQL in `platform-api/sql/drizzle-reference/`.
+
+```bash
+cd api
+source .venv/bin/activate
+alembic revision --autogenerate -m "describe change"
+alembic upgrade head
+```
+
+Set `DATABASE_URL` in `.env` before running.

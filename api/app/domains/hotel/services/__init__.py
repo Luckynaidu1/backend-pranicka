@@ -1,0 +1,1 @@
+"""Hotel application services (operations, staff, screens, …)."""
