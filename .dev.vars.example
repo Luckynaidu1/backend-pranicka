@@ -1,0 +1,8 @@
+ENVIRONMENT=development
+DATABASE_URL=postgresql+psycopg://USER:PASS@host:5432/platform
+ADMIN_API_KEY=dev-admin-api-key-32chars-minimum-change-me!!
+INVITATION_TOKEN_PEPPER=dev-invitation-pepper-32chars-minimum!!
+JWT_ACCESS_SECRET=dev-jwt-access-secret-min-32-chars-change-me!!
+JWT_REFRESH_SECRET=dev-jwt-refresh-secret-min-32-chars-change!!
+CORS_ORIGINS=http://localhost:5001,http://localhost:5002
+WHATSAPP_PROVIDER=none

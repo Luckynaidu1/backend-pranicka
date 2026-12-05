@@ -79,6 +79,11 @@ def create_app() -> FastAPI:
             },
         )
 
+    @app.get("/health")
+    def container_liveness():
+        """Cloudflare Container readiness (no DB check)."""
+        return {"status": "ok"}
+
     register_routes(app)
     return app
 

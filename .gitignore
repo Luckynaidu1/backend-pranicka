@@ -10,3 +10,5 @@ dist
 api/var/
 .whatsapp-auth/
 whatsapp-bridge/node_modules/
+.wrangler
+.dev.vars
