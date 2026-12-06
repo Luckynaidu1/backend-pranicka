@@ -41,18 +41,22 @@ def health(
     settings: Settings = Depends(get_settings),
 ) -> dict:
     postgres = _postgres_ok(db)
+    emailjs_ready = emailjs_invitations_ready(settings)
     return {
         "status": "ok" if postgres else "degraded",
         "postgres": postgres,
         "redis": _redis_ok(settings.REDIS_URL),
-    }
-
-
+        "invitation_email_provider": invitation_email_provider(settings),
+        "emailjs_ready": emailjs_ready,
         "emailjs_config_missing": (
             emailjs_missing_fields(settings)
             if settings.EMAILJS_ENABLED and not emailjs_ready
             else []
         ),
+    }
+
+
+@router.get("/ready")
 def ready(response: Response, db: Session = Depends(get_db)) -> dict:
     postgres = _postgres_ok(db)
     if not postgres:
