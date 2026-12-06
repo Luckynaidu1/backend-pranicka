@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 from datetime import datetime, timedelta, timezone
 from typing import List
 from uuid import UUID
@@ -9,7 +10,7 @@ from sqlalchemy.orm import Session
 
 from app.core.config import Settings
 from app.platform.invitations.schemas import InvitationCreate, InvitationOut
-from app.infrastructure.email.sender import send_invitation_email
+from app.infrastructure.email.invitation_delivery import deliver_invitation_email
 from app.platform.invitations.mail import build_invitation_html, build_invitation_subject
 from app.infrastructure.security.admin_auth import hash_invitation_token, new_invitation_token
 from app.platform.administration.domain.enums import InvitationStatus
@@ -64,14 +65,35 @@ class InvitationService:
             expires_at=expires_at,
         )
         row = self._repo.add(row)
-        delivery = await send_invitation_email(
-            settings,
-            to_email=row.invitee_email,
-            subject=subject,
-            html_body=email_html,
-        )
+        try:
+            delivery = await deliver_invitation_email(
+                settings,
+                to_email=row.invitee_email,
+                owner_name=body.owner_name,
+                organization_name=body.organization_name,
+                product_label=product_label,
+                role_label=role_label,
+                accept_url=accept_url,
+                token=token,
+                expires_label=expires_label,
+                subject=subject,
+                html_body=email_html,
+            )
+        except Exception as exc:
+            logging.getLogger(__name__).warning(
+                "Invitation email step failed for %s: %s",
+                row.invitee_email,
+                exc,
+            )
+            delivery = "outbox:unavailable"
         out = InvitationOut.model_validate(row)
-        return out.model_copy(update={"email_delivery": delivery})
+        return out.model_copy(
+            update={
+                "email_delivery": delivery,
+                "accept_url": accept_url,
+                "invitation_token": token,
+            }
+        )
 
     def list_invitations(self) -> List[Invitation]:
         return self._repo.list_all()

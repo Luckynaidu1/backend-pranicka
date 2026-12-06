@@ -86,6 +86,6 @@ curl -sS -X POST http://localhost:8090/v1/invitations \
   }'
 ```
 
-Without SMTP, HTML is written to `var/mail_outbox/` (the create response includes `email_delivery: outbox:…`). With `SMTP_HOST` set, mail is sent via your SMTP server and `email_delivery` is `smtp` (no third-party service unless you configure one).
+Invitation email order: **EmailJS** (when `EMAILJS_ENABLED` and keys are set) → **SMTP** (when `SMTP_INVITATIONS_ENABLED` and `SMTP_HOST` are set) → **outbox** file under `var/mail_outbox/`. The create response `email_delivery` is `emailjs`, `smtp`, or `outbox:…`. See [`docs/emailjs/README.md`](../docs/emailjs/README.md).
 
 The invite link uses `INVITE_PUBLIC_BASE_URL?token=…` (default `http://localhost:5001/invitation`). On that page the invitee sets a password via `POST /v1/public/invitations/{token}/accept`, then signs in on the product app with `POST /v1/auth/tenant-login` (`email` + `password`).

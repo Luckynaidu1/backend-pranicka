@@ -1,0 +1,10 @@
+Hi {{name}},
+
+{{message}}
+
+Open your invitation:
+{{invite_url}}
+
+Invitation token: {{token}}
+
+Valid until: {{time}}

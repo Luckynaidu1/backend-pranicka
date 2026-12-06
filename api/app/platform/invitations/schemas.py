@@ -61,6 +61,14 @@ class InvitationOut(BaseModel):
     expires_at: datetime
     company_account_id: Optional[UUID]
     email_delivery: Optional[str] = None
+    accept_url: Optional[str] = Field(
+        default=None,
+        description="Set only on create — invite link to share when email was not sent.",
+    )
+    invitation_token: Optional[str] = Field(
+        default=None,
+        description="Set only on create — raw token for EmailJS {{token}} (not returned on list/get).",
+    )
 
 
 class InvitationAcceptRequest(BaseModel):

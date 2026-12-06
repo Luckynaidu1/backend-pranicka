@@ -28,7 +28,7 @@ async def send_invitation_email(
     html_body: str,
 ) -> str:
     """Returns delivery channel: smtp | outbox:path (SMTP failures fall back to outbox)."""
-    if not settings.SMTP_HOST:
+    if not settings.SMTP_HOST or not settings.SMTP_INVITATIONS_ENABLED:
         return _write_outbox(settings, to_email=to_email, html_body=html_body)
 
     message = EmailMessage()
@@ -48,9 +48,13 @@ async def send_invitation_email(
             password=settings.SMTP_PASSWORD or None,
             start_tls=not use_implicit_tls,
             use_tls=use_implicit_tls,
-            timeout=30,
+            timeout=5,
         )
         return "smtp"
     except Exception as exc:
         logger.warning("SMTP invitation send failed for %s: %s", to_email, exc)
-        return _write_outbox(settings, to_email=to_email, html_body=html_body)
+        try:
+            return _write_outbox(settings, to_email=to_email, html_body=html_body)
+        except OSError as outbox_exc:
+            logger.warning("Invitation outbox write failed for %s: %s", to_email, outbox_exc)
+            return "outbox:unavailable"

@@ -72,11 +72,21 @@ class Settings(BaseSettings):
     PRODUCT_APP_HOSPITAL_URL: str = "http://localhost:5005"
 
     SMTP_HOST: str = ""
+    """When false, invitations skip SMTP (outbox only). Use on hosts that block outbound :587."""
+    SMTP_INVITATIONS_ENABLED: bool = True
     SMTP_PORT: int = 587
     SMTP_USER: str = ""
     SMTP_PASSWORD: str = ""
     SMTP_FROM: str = "Lucky Admin <no-reply@lucky.local>"
     MAIL_OUTBOX_DIR: str = "var/mail_outbox"
+
+    EMAILJS_ENABLED: bool = False
+    EMAILJS_SERVICE_ID: str = ""
+    EMAILJS_TEMPLATE_ID: str = ""
+    """Public key (EmailJS → Account → API keys → Public Key). Sent as user_id in API."""
+    EMAILJS_PUBLIC_KEY: str = ""
+    """Private key — required for server-side send from Railway (enable in EmailJS account)."""
+    EMAILJS_PRIVATE_KEY: str = ""
 
     AWS_REGION: str = "ap-southeast-2"
     AWS_ACCESS_KEY_ID: str = ""

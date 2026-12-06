@@ -1,0 +1,59 @@
+from __future__ import annotations
+
+import logging
+
+import httpx
+
+from app.core.config import Settings
+
+logger = logging.getLogger(__name__)
+
+EMAILJS_SEND_URL = "https://api.emailjs.com/api/v1.0/email/send"
+
+
+async def send_invitation_emailjs(
+    settings: Settings,
+    *,
+    to_email: str,
+    owner_name: str,
+    organization_name: str,
+    product_label: str,
+    role_label: str,
+    accept_url: str,
+    token: str,
+    expires_label: str,
+) -> None:
+    if not settings.emailjs_invitations_enabled:
+        raise RuntimeError("EmailJS is not configured")
+
+    message = (
+        f"You've been invited to set up {organization_name} on {product_label} "
+        f"as {role_label}."
+    )
+    template_params = {
+        "to_email": to_email,
+        "name": owner_name,
+        "time": expires_label,
+        "token": token,
+        "invite_url": accept_url,
+        "message": message,
+    }
+    payload: dict = {
+        "service_id": settings.EMAILJS_SERVICE_ID,
+        "template_id": settings.EMAILJS_TEMPLATE_ID,
+        "user_id": settings.EMAILJS_PUBLIC_KEY,
+        "template_params": template_params,
+    }
+    if settings.EMAILJS_PRIVATE_KEY.strip():
+        payload["accessToken"] = settings.EMAILJS_PRIVATE_KEY.strip()
+
+    async with httpx.AsyncClient(timeout=20.0) as client:
+        response = await client.post(EMAILJS_SEND_URL, json=payload)
+        if response.status_code >= 400:
+            logger.warning(
+                "EmailJS invitation failed for %s: %s %s",
+                to_email,
+                response.status_code,
+                response.text[:500],
+            )
+            response.raise_for_status()
