@@ -28,7 +28,7 @@ def relink_baileys(settings: Settings, property_id: str) -> dict[str, Any]:
     r = httpx.post(
         f"{base}/relink?session={_session_q(property_id)}",
         json={"session": property_id},
-        timeout=30.0,
+        timeout=90.0,
     )
     r.raise_for_status()
     return r.json()

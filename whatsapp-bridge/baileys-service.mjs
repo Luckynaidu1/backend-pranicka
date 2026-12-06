@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 import makeWASocket, {
+  Browsers,
   DisconnectReason,
   fetchLatestBaileysVersion,
   useMultiFileAuthState,
@@ -38,6 +39,16 @@ function delay(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+function disconnectMessage(lastDisconnect) {
+  const err = lastDisconnect?.error;
+  const statusCode = err?.output?.statusCode;
+  const text = err?.message || err?.output?.payload?.message;
+  if (text && statusCode) return `${text} (${statusCode})`;
+  if (text) return text;
+  if (statusCode) return `WhatsApp disconnected (${statusCode})`;
+  return undefined;
+}
+
 async function renderQrDataUrl(qr) {
   if (!qr) return undefined;
   return QRCode.toDataURL(qr, { margin: 1, width: 280 });
@@ -59,6 +70,8 @@ class BaileysSession {
     /** @type {Promise<void> | null} */
     this.starting = null;
     this.linkingPaused = false;
+    /** @type {string | null} */
+    this.lastError = null;
   }
 
   clearAuthDir() {
@@ -90,19 +103,27 @@ class BaileysSession {
     ensureAuthDir(this.authDirResolved);
 
     const { state, saveCreds } = await useMultiFileAuthState(this.authDirResolved);
-    const { version } = await fetchLatestBaileysVersion();
+    let version;
+    try {
+      ({ version } = await fetchLatestBaileysVersion());
+    } catch (err) {
+      this.lastError = err instanceof Error ? err.message : 'Could not fetch WhatsApp version';
+      this.phase = 'closed';
+      throw err;
+    }
 
     this.phase = 'connecting';
     this.latestQrRaw = null;
+    this.lastError = null;
 
     const sock = makeWASocket({
       version,
       auth: state,
-      printQRInTerminal: false,
       logger: baileysLogger,
-      browser: ['Pranicka', 'Hotel', `B-${this.sessionId.slice(0, 24)}`],
+      browser: Browsers.macOS('Desktop'),
       syncFullHistory: false,
       generateHighQualityLinkPreview: true,
+      getMessage: async () => undefined,
     });
 
     this.socket = sock;
@@ -116,11 +137,13 @@ class BaileysSession {
       if (qr) {
         self.phase = 'qr';
         self.latestQrRaw = qr;
+        self.lastError = null;
       }
 
       if (connection === 'open') {
         self.phase = 'open';
         self.latestQrRaw = null;
+        self.lastError = null;
         const me = sock.user?.id?.split(':')[0] ?? sock.user?.id?.split('@')[0];
         self.linkedPhone = me ?? null;
         if (isNewLogin) {
@@ -129,9 +152,12 @@ class BaileysSession {
       }
 
       if (connection === 'close') {
+        const msg = disconnectMessage(lastDisconnect);
+        self.lastError = msg ?? 'Connection closed';
         self.phase = 'closed';
         const statusCode = lastDisconnect?.error?.output?.statusCode;
         const shouldReconnect = statusCode !== DisconnectReason.loggedOut;
+        console.warn('[whatsapp-bridge] close', self.sessionId, self.lastError);
         self.socket = null;
         if (shouldReconnect) {
           setTimeout(() => {
@@ -168,6 +194,9 @@ class BaileysSession {
     ) {
       void this.start();
     }
+    const qrDataUrl = this.linkingPaused ? undefined : await renderQrDataUrl(this.latestQrRaw);
+    const message =
+      this.lastError && !this.linkedPhone && !qrDataUrl ? this.lastError : undefined;
     return {
       session: this.sessionId,
       provider: 'baileys',
@@ -179,8 +208,9 @@ class BaileysSession {
           (this.phase === 'idle' && !this.linkedPhone)),
       phase: this.phase,
       paused: this.linkingPaused,
-      qrDataUrl: this.linkingPaused ? undefined : await renderQrDataUrl(this.latestQrRaw),
+      qrDataUrl,
       linkedPhone: this.linkingPaused ? null : this.linkedPhone,
+      message,
     };
   }
 
@@ -196,6 +226,7 @@ class BaileysSession {
     this.phase = 'idle';
     this.latestQrRaw = null;
     this.linkedPhone = null;
+    this.lastError = null;
     this.clearAuthDir();
     return this.getStatus();
   }
@@ -203,6 +234,7 @@ class BaileysSession {
   async restart() {
     this.linkingPaused = false;
     this.starting = null;
+    this.lastError = null;
     await this.stopSocket();
     this.phase = 'idle';
     this.latestQrRaw = null;
@@ -210,18 +242,14 @@ class BaileysSession {
     this.clearAuthDir();
     await this.start();
 
-    const deadline = Date.now() + 30_000;
+    const deadline = Date.now() + 60_000;
     while (Date.now() < deadline) {
       if (this.latestQrRaw || this.phase === 'open') {
         return this.getStatus();
       }
-      await delay(400);
-    }
-    return this.getStatus();
-  }
-
-  async sendText(to, message) {
-    if (!this.socket || this.phase !== 'open') {
+      if (this.phase === 'closed' && this.lastError && !this.starting) {
+        await delay(800);
+        void this.start();
       throw new Error('WhatsApp (Baileys) is not connected. Scan the QR in hotel settings first.');
     }
     const recipient = normalizeWhatsAppRecipient(to);
