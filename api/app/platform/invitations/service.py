@@ -65,29 +65,31 @@ class InvitationService:
             expires_at=expires_at,
         )
         row = self._repo.add(row)
-        delivery = "outbox:unavailable"
+        delivery = "client"
         send_error: str | None = None
-        try:
-            delivery, send_error = await deliver_invitation_email(
-                settings,
-                to_email=row.invitee_email,
-                owner_name=body.owner_name,
-                organization_name=body.organization_name,
-                product_label=product_label,
-                role_label=role_label,
-                accept_url=accept_url,
-                token=token,
-                expires_label=expires_label,
-                subject=subject,
-                html_body=email_html,
-            )
-        except Exception as exc:
-            logging.getLogger(__name__).warning(
-                "Invitation email step failed for %s: %s",
-                row.invitee_email,
-                exc,
-            )
-            send_error = str(exc).strip() or exc.__class__.__name__
+        if settings.INVITATION_SERVER_EMAIL_ENABLED:
+            delivery = "outbox:unavailable"
+            try:
+                delivery, send_error = await deliver_invitation_email(
+                    settings,
+                    to_email=row.invitee_email,
+                    owner_name=body.owner_name,
+                    organization_name=body.organization_name,
+                    product_label=product_label,
+                    role_label=role_label,
+                    accept_url=accept_url,
+                    token=token,
+                    expires_label=expires_label,
+                    subject=subject,
+                    html_body=email_html,
+                )
+            except Exception as exc:
+                logging.getLogger(__name__).warning(
+                    "Invitation email step failed for %s: %s",
+                    row.invitee_email,
+                    exc,
+                )
+                send_error = str(exc).strip() or exc.__class__.__name__
         out = InvitationOut.model_validate(row)
         return out.model_copy(
             update={

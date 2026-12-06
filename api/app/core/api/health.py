@@ -47,7 +47,7 @@ def health(
         "postgres": postgres,
         "redis": _redis_ok(settings.REDIS_URL),
         "invitation_email_provider": invitation_email_provider(settings),
-        "emailjs_ready": emailjs_ready,
+        "emailjs_invitations_ready": emailjs_ready,
         "emailjs_config_missing": (
             emailjs_missing_fields(settings)
             if settings.EMAILJS_ENABLED and not emailjs_ready

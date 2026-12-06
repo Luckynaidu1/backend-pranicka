@@ -52,12 +52,16 @@ const token = url.searchParams.get('token');
 
 ## API env
 
-Set on **local** `platform-api/api/.env` and on **Railway** (dev-api). Turn off SMTP for invites when using EmailJS so requests finish in ~1s instead of timing out on blocked port 587.
+Set on **local** `platform-api/api/.env` and on **Railway** (dev-api).
+
+**Local:** prefer `SMTP_INVITATIONS_ENABLED=true` — Gmail SMTP sets the real **To:** to the email from the invite form. Server-side EmailJS often returns **403** until [Security → Hybrid / non-browser API](https://dashboard.emailjs.com/admin/account/security) is enabled.
+
+**Railway:** if port 587 is blocked, use EmailJS with Hybrid + private key and `SMTP_INVITATIONS_ENABLED=false`.
 
 ```env
 INVITE_PUBLIC_BASE_URL=https://your-admin-host/invitation
 
-SMTP_INVITATIONS_ENABLED=false
+SMTP_INVITATIONS_ENABLED=true
 
 EMAILJS_ENABLED=true
 EMAILJS_SERVICE_ID=service_rjzhugk
@@ -80,7 +84,7 @@ The API sends invites via `POST https://api.emailjs.com/api/v1.0/email/send` and
    - `invitation_email_provider`: `"emailjs"`
    - `emailjs_invitations_ready`: `true`
    - `emailjs_config_missing`: `[]`
-4. Template **To Email** must be `{{to_email}}` or `{{email}}` (API sends both).
+4. Template **To Email** must be `{{to_email}}` or `{{email}}` — **not** a fixed Gmail address. If To is hardcoded, every invite goes to that inbox instead of the form field.
 
 5. If admin shows **Invitation email sent** but nothing arrives: open **EmailJS → Email History**. No row = API did not reach EmailJS (check `email_send_error` / `email_delivery` on `POST /invitations`). Row **Sent** = check spam; Gmail service is the connected inbox.
 

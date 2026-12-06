@@ -54,6 +54,8 @@ class Settings(BaseSettings):
 
     INVITE_PUBLIC_BASE_URL: str = "http://localhost:5001/invitation"
     INVITE_TTL_HOURS: int = 168
+    """When false, API only stores the invite and returns accept_url; admin sends via EmailJS in the browser."""
+    INVITATION_SERVER_EMAIL_ENABLED: bool = False
 
     RAZORPAY_KEY_ID: str = ""
     RAZORPAY_KEY_SECRET: str = ""

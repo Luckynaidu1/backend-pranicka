@@ -33,9 +33,13 @@ async def send_invitation_emailjs(
         f"You've been invited to set up {organization_name} on {product_label} "
         f"as {role_label}."
     )
+    recipient = to_email.strip().lower()
     template_params = {
-        "to_email": to_email,
-        "email": to_email,
+        "to_email": recipient,
+        "email": recipient,
+        "to": recipient,
+        "user_email": recipient,
+        "recipient_email": recipient,
         "name": owner_name,
         "time": expires_label,
         "token": token,

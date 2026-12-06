@@ -23,8 +23,8 @@ def emailjs_invitations_ready(settings: Settings) -> bool:
 
 
 def invitation_email_provider(settings: Settings) -> str:
-    if emailjs_invitations_ready(settings):
-        return "emailjs"
     if settings.SMTP_INVITATIONS_ENABLED and settings.SMTP_HOST.strip():
         return "smtp"
+    if emailjs_invitations_ready(settings):
+        return "emailjs"
     return "outbox"

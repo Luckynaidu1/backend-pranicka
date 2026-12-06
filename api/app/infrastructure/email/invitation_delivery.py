@@ -23,7 +23,21 @@ async def deliver_invitation_email(
     subject: str,
     html_body: str,
 ) -> tuple[str, str | None]:
-    """Returns (delivery channel, optional error when EmailJS failed and fell back)."""
+    """Returns (delivery channel, optional error when a provider failed and fell back)."""
+    errors: list[str] = []
+
+    # SMTP sets the real To: header — reliable when EmailJS template/server API is misconfigured.
+    if settings.SMTP_HOST and settings.SMTP_INVITATIONS_ENABLED:
+        channel = await send_invitation_email(
+            settings,
+            to_email=to_email,
+            subject=subject,
+            html_body=html_body,
+        )
+        if channel == "smtp":
+            return "smtp", None
+        errors.append("SMTP send failed")
+
     if settings.emailjs_invitations_enabled:
         try:
             await send_invitation_emailjs(
@@ -40,14 +54,8 @@ async def deliver_invitation_email(
             return "emailjs", None
         except Exception as exc:
             logger.warning("EmailJS failed for %s: %s", to_email, exc)
-            send_error = str(exc).strip() or exc.__class__.__name__
-            fallback = await send_invitation_email(
-                settings,
-                to_email=to_email,
-                subject=subject,
-                html_body=html_body,
-            )
-            return fallback, f"EmailJS failed ({send_error})"
+            detail = str(exc).strip() or exc.__class__.__name__
+            errors.append(f"EmailJS failed ({detail})")
 
     channel = await send_invitation_email(
         settings,
@@ -55,4 +63,4 @@ async def deliver_invitation_email(
         subject=subject,
         html_body=html_body,
     )
-    return channel, None
+    return channel, ("; ".join(errors) if errors else None)
