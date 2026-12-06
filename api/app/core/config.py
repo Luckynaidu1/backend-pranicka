@@ -109,6 +109,12 @@ class Settings(BaseSettings):
         return bool(self.PAYLOAD_ENCRYPTION_ENABLED)
 
     @property
+    def emailjs_invitations_enabled(self) -> bool:
+        from app.infrastructure.email.emailjs_config import emailjs_invitations_ready
+
+        return emailjs_invitations_ready(self)
+
+    @property
     def cors_origin_list(self) -> List[str]:
         return [o.strip() for o in self.CORS_ORIGINS.split(",") if o.strip()]
 

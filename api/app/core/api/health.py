@@ -6,6 +6,11 @@ from sqlalchemy.orm import Session
 
 from app.core.config import Settings, get_settings
 from app.core.database import get_db
+from app.infrastructure.email.emailjs_config import (
+    emailjs_invitations_ready,
+    emailjs_missing_fields,
+    invitation_email_provider,
+)
 
 router = APIRouter(tags=["health"])
 
@@ -43,7 +48,11 @@ def health(
     }
 
 
-@router.get("/ready")
+        "emailjs_config_missing": (
+            emailjs_missing_fields(settings)
+            if settings.EMAILJS_ENABLED and not emailjs_ready
+            else []
+        ),
 def ready(response: Response, db: Session = Depends(get_db)) -> dict:
     postgres = _postgres_ok(db)
     if not postgres:

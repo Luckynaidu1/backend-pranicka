@@ -24,7 +24,10 @@ async def send_invitation_emailjs(
     expires_label: str,
 ) -> None:
     if not settings.emailjs_invitations_enabled:
-        raise RuntimeError("EmailJS is not configured")
+        from app.infrastructure.email.emailjs_config import emailjs_missing_fields
+
+        missing = ", ".join(emailjs_missing_fields(settings))
+        raise RuntimeError(f"EmailJS is not fully configured (missing: {missing})")
 
     message = (
         f"You've been invited to set up {organization_name} on {product_label} "
@@ -44,8 +47,7 @@ async def send_invitation_emailjs(
         "user_id": settings.EMAILJS_PUBLIC_KEY,
         "template_params": template_params,
     }
-    if settings.EMAILJS_PRIVATE_KEY.strip():
-        payload["accessToken"] = settings.EMAILJS_PRIVATE_KEY.strip()
+    payload["accessToken"] = settings.EMAILJS_PRIVATE_KEY.strip()
 
     async with httpx.AsyncClient(timeout=20.0) as client:
         response = await client.post(EMAILJS_SEND_URL, json=payload)

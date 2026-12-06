@@ -71,3 +71,18 @@ EMAILJS_PRIVATE_KEY=your_private_key
 - **Keys:** Account → API keys → Public Key (`user_id` in API) and **Private Key** (enable “Allow server-side requests” / strict mode, then add `EMAILJS_PRIVATE_KEY`).
 
 The API sends invites via `POST https://api.emailjs.com/api/v1.0/email/send` and returns `email_delivery: "emailjs"` on success.
+
+### Verify configuration
+
+1. Fill **all** of `EMAILJS_*` in `platform-api/api/.env` (private key is required for server-side send).
+2. Restart the API.
+3. `GET http://localhost:8080/health` should show:
+   - `invitation_email_provider`: `"emailjs"`
+   - `emailjs_invitations_ready`: `true`
+   - `emailjs_config_missing`: `[]`
+4. Or run a test send:
+
+```bash
+cd platform-api/api
+python3 scripts/test_emailjs_invitation.py your-email@gmail.com
+```

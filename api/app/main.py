@@ -34,6 +34,23 @@ _ADMIN_BOOTSTRAP_TABLES = [
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
+    import logging
+
+    from app.infrastructure.email.emailjs_config import (
+        emailjs_invitations_ready,
+        emailjs_missing_fields,
+        invitation_email_provider,
+    )
+
+    log = logging.getLogger(__name__)
+    provider = invitation_email_provider(settings)
+    log.info("Invitation emails: provider=%s", provider)
+    if settings.EMAILJS_ENABLED and not emailjs_invitations_ready(settings):
+        log.warning(
+            "EMAILJS_ENABLED but not ready — missing: %s",
+            ", ".join(emailjs_missing_fields(settings)),
+        )
+
     Base.metadata.create_all(bind=engine, tables=_ADMIN_BOOTSTRAP_TABLES)
     if settings.WHATSAPP_PROVIDER == "baileys":
         try:
