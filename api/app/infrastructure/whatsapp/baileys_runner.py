@@ -14,12 +14,24 @@ from app.core.config import Settings
 _process: Optional[subprocess.Popen] = None
 
 
-def _platform_api_root() -> Path:
-    return Path(__file__).resolve().parents[4]
+def _bridge_dir(settings: Settings | None = None) -> Path:
+    explicit = (settings.WHATSAPP_BAILEYS_BRIDGE_DIR.strip() if settings else "") or ""
+    if explicit:
+        p = Path(explicit)
+        if (p / "server.mjs").is_file():
+            return p.resolve()
+        if p.name != "whatsapp-bridge" and (p / "whatsapp-bridge" / "server.mjs").is_file():
+            return (p / "whatsapp-bridge").resolve()
+    here = Path(__file__).resolve()
+    for parent in here.parents:
+        candidate = parent / "whatsapp-bridge"
+        if (candidate / "server.mjs").is_file():
+            return candidate
+    return here.parents[4] / "whatsapp-bridge"
 
 
-def _bridge_dir() -> Path:
-    return _platform_api_root() / "whatsapp-bridge"
+def _platform_api_root(settings: Settings | None = None) -> Path:
+    return _bridge_dir(settings).parent
 
 
 def resolve_baileys_auth_dir(settings: Settings) -> Path:
@@ -27,7 +39,7 @@ def resolve_baileys_auth_dir(settings: Settings) -> Path:
     p = Path(raw)
     if p.is_absolute():
         return p
-    return (_platform_api_root() / p).resolve()
+    return (_platform_api_root(settings) / p).resolve()
 
 
 def bridge_base_url(settings: Settings) -> str:
@@ -55,7 +67,7 @@ def ensure_baileys_bridge(settings: Settings) -> None:
     if _bridge_healthy(base):
         return
 
-    bridge = _bridge_dir()
+    bridge = _bridge_dir(settings)
     entry = bridge / "server.mjs"
     if not entry.is_file():
         raise RuntimeError(f"WhatsApp bridge missing at {entry}")

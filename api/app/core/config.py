@@ -34,6 +34,7 @@ class Settings(BaseSettings):
     WHATSAPP_GRAPH_VERSION: str = "v21.0"
     WHATSAPP_DEV_MOCK: bool = False
     WHATSAPP_BAILEYS_AUTH_DIR: str = ".whatsapp-auth"
+    WHATSAPP_BAILEYS_BRIDGE_DIR: str = ""
     WHATSAPP_BAILEYS_BRIDGE_PORT: int = 8787
     WHATSAPP_BAILEYS_BRIDGE_URL: str = ""
 

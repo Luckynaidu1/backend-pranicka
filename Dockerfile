@@ -3,13 +3,15 @@ FROM python:3.12-slim
 
 WORKDIR /app
 
-RUN apt-get update && apt-get install -y --no-install-recommends libpq5 \
+RUN apt-get update && apt-get install -y --no-install-recommends libpq5 nodejs npm \
   && rm -rf /var/lib/apt/lists/*
 
 COPY api/requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
 COPY api/ .
+COPY whatsapp-bridge ./whatsapp-bridge
+RUN cd whatsapp-bridge && npm ci --omit=dev
 
 ENV PYTHONPATH=/app
 EXPOSE 8080

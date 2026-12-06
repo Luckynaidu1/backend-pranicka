@@ -1,0 +1,3 @@
+# Build from repo root so the image includes whatsapp-bridge + Node (Baileys QR).
+[build]
+dockerfilePath = "Dockerfile"
