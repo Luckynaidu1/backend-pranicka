@@ -22,8 +22,8 @@ async def deliver_invitation_email(
     expires_label: str,
     subject: str,
     html_body: str,
-) -> str:
-    """Returns delivery channel: emailjs | smtp | outbox:path | outbox:unavailable."""
+) -> tuple[str, str | None]:
+    """Returns (delivery channel, optional error when EmailJS failed and fell back)."""
     if settings.emailjs_invitations_enabled:
         try:
             await send_invitation_emailjs(
@@ -37,13 +37,22 @@ async def deliver_invitation_email(
                 token=token,
                 expires_label=expires_label,
             )
-            return "emailjs"
+            return "emailjs", None
         except Exception as exc:
             logger.warning("EmailJS failed for %s: %s", to_email, exc)
+            send_error = str(exc).strip() or exc.__class__.__name__
+            fallback = await send_invitation_email(
+                settings,
+                to_email=to_email,
+                subject=subject,
+                html_body=html_body,
+            )
+            return fallback, f"EmailJS failed ({send_error})"
 
-    return await send_invitation_email(
+    channel = await send_invitation_email(
         settings,
         to_email=to_email,
         subject=subject,
         html_body=html_body,
     )
+    return channel, None

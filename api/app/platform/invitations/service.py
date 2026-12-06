@@ -65,8 +65,10 @@ class InvitationService:
             expires_at=expires_at,
         )
         row = self._repo.add(row)
+        delivery = "outbox:unavailable"
+        send_error: str | None = None
         try:
-            delivery = await deliver_invitation_email(
+            delivery, send_error = await deliver_invitation_email(
                 settings,
                 to_email=row.invitee_email,
                 owner_name=body.owner_name,
@@ -85,11 +87,12 @@ class InvitationService:
                 row.invitee_email,
                 exc,
             )
-            delivery = "outbox:unavailable"
+            send_error = str(exc).strip() or exc.__class__.__name__
         out = InvitationOut.model_validate(row)
         return out.model_copy(
             update={
                 "email_delivery": delivery,
+                "email_send_error": send_error,
                 "accept_url": accept_url,
                 "invitation_token": token,
             }

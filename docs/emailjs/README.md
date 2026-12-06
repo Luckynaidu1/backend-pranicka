@@ -80,7 +80,11 @@ The API sends invites via `POST https://api.emailjs.com/api/v1.0/email/send` and
    - `invitation_email_provider`: `"emailjs"`
    - `emailjs_invitations_ready`: `true`
    - `emailjs_config_missing`: `[]`
-4. Or run a test send:
+4. Template **To Email** must be `{{to_email}}` or `{{email}}` (API sends both).
+
+5. If admin shows **Invitation email sent** but nothing arrives: open **EmailJS → Email History**. No row = API did not reach EmailJS (check `email_send_error` / `email_delivery` on `POST /invitations`). Row **Sent** = check spam; Gmail service is the connected inbox.
+
+6. Or run a test send:
 
 ```bash
 cd platform-api/api

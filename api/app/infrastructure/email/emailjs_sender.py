@@ -35,6 +35,7 @@ async def send_invitation_emailjs(
     )
     template_params = {
         "to_email": to_email,
+        "email": to_email,
         "name": owner_name,
         "time": expires_label,
         "token": token,
@@ -51,11 +52,13 @@ async def send_invitation_emailjs(
 
     async with httpx.AsyncClient(timeout=20.0) as client:
         response = await client.post(EMAILJS_SEND_URL, json=payload)
+        body_preview = response.text[:500]
         if response.status_code >= 400:
             logger.warning(
                 "EmailJS invitation failed for %s: %s %s",
                 to_email,
                 response.status_code,
-                response.text[:500],
+                body_preview,
             )
             response.raise_for_status()
+        logger.info("EmailJS invitation accepted for %s: %s", to_email, body_preview or response.status_code)
