@@ -250,6 +250,14 @@ class BaileysSession {
       if (this.phase === 'closed' && this.lastError && !this.starting) {
         await delay(800);
         void this.start();
+      }
+      await delay(400);
+    }
+    return this.getStatus();
+  }
+
+  async sendText(to, message) {
+    if (!this.socket || this.phase !== 'open') {
       throw new Error('WhatsApp (Baileys) is not connected. Scan the QR in hotel settings first.');
     }
     const recipient = normalizeWhatsAppRecipient(to);
