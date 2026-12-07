@@ -14,6 +14,21 @@ from app.core.config import Settings
 _process: Optional[subprocess.Popen] = None
 
 
+def _compact_bridge_error(raw: str) -> str:
+    """Short message for hotel UI — avoid dumping full Node stack traces."""
+    text = (raw or "").strip()
+    if not text:
+        return "WhatsApp bridge failed to start. Redeploy the API or run npm install in whatsapp-bridge."
+    if "SyntaxError" in text:
+        line = next((ln.strip() for ln in text.splitlines() if ln.strip().startswith("SyntaxError:")), "")
+        return line or "WhatsApp bridge has a JavaScript syntax error — redeploy the latest backend."
+    if "Run: cd" in text and "npm install" in text:
+        return "WhatsApp bridge dependencies missing on the server (npm install in whatsapp-bridge)."
+    if len(text) > 280:
+        return f"{text[:280]}…"
+    return text
+
+
 def _bridge_dir(settings: Settings | None = None) -> Path:
     explicit = (settings.WHATSAPP_BAILEYS_BRIDGE_DIR.strip() if settings else "") or ""
     if explicit:
@@ -94,7 +109,9 @@ def ensure_baileys_bridge(settings: Settings) -> None:
     while time.time() < deadline:
         if _process.poll() is not None:
             out = (_process.stdout.read() if _process.stdout else b"").decode("utf-8", "ignore")
-            raise RuntimeError(f"WhatsApp bridge exited early:\n{out[-2000:]}")
+            raise RuntimeError(
+                f"WhatsApp bridge exited early: {_compact_bridge_error(out[-2000:])}"
+            )
         if _bridge_healthy(base):
             return
         time.sleep(0.4)

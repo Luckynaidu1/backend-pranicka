@@ -11,7 +11,9 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 COPY api/ .
 COPY whatsapp-bridge ./whatsapp-bridge
-RUN cd whatsapp-bridge && npm ci --omit=dev
+RUN cd whatsapp-bridge && npm ci --omit=dev \
+  && node --check baileys-service.mjs \
+  && node --check server.mjs
 
 ENV PYTHONPATH=/app
 EXPOSE 8080
