@@ -5,7 +5,14 @@ import hashlib
 import hmac
 import logging
 import time
+import warnings
 from typing import Any
+
+warnings.filterwarnings(
+    "ignore",
+    message="pkg_resources is deprecated as an API",
+    category=UserWarning,
+)
 
 import razorpay
 from fastapi import HTTPException
