@@ -366,7 +366,7 @@ def guest_invite_complete(
     settings: Settings = Depends(get_settings),
 ) -> dict:
     try:
-        return complete_guest_book_via_invite(db, token, body.model_dump(), settings=settings)
+        return complete_guest_book_via_invite(db, token, body.model_dump())
     except HotelNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except (HotelConflictError, HotelValidationError, ValueError) as exc:

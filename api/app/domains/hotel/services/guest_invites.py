@@ -17,6 +17,11 @@ from app.domains.hotel.services.guest_invite_db import (
     public_invite_payload,
 )
 from app.domains.hotel.services.id_proof import validate_guest_id_proof_document
+from app.domains.hotel.services.food_razorpay import (
+    create_food_razorpay_order,
+    verify_food_razorpay_payment,
+)
+from app.core.config import Settings
 from app.db.models.hotel import HotelProperty
 
 
@@ -58,6 +63,34 @@ def get_public_guest_invite(db: Session, token: str) -> Optional[dict]:
     if not invite:
         return None
     return public_invite_payload(db, invite)
+
+
+def guest_invite_razorpay_create_order(
+    db: Session, token: str, body: dict[str, Any], settings: Settings
+) -> dict[str, Any]:
+    invite = get_invite(db, token)
+    if not invite or invite.invite_kind != "room_book":
+        raise ValueError("Invite not found")
+    amount_paise = round(float(body["amountInr"]) * 100)
+    return create_food_razorpay_order(
+        settings,
+        amount=amount_paise,
+        receipt=body.get("receipt") or f"guest_{token[:24]}",
+    )
+
+
+def guest_invite_razorpay_verify_payment(
+    db: Session, token: str, body: dict[str, Any], settings: Settings
+) -> dict[str, Any]:
+    invite = get_invite(db, token)
+    if not invite or invite.invite_kind != "room_book":
+        raise ValueError("Invite not found")
+    return verify_food_razorpay_payment(
+        settings,
+        razorpay_order_id=str(body.get("razorpay_order_id") or ""),
+        razorpay_payment_id=str(body.get("razorpay_payment_id") or ""),
+        razorpay_signature=str(body.get("razorpay_signature") or ""),
+    )
 
 
 def complete_guest_book_via_invite(db: Session, token: str, body: dict[str, Any]) -> dict:
