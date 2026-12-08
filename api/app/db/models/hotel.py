@@ -330,6 +330,96 @@ class HotelGuestInvite(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
 
+class HotelPmsWaterTankerLog(Base):
+    __tablename__ = "hotel_pms_water_tanker_log"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    property_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("hotel_properties.id", ondelete="CASCADE"), nullable=False
+    )
+    external_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    arrival_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    vendor_name: Mapped[str] = mapped_column(String(160), nullable=False)
+    vehicle_number: Mapped[str] = mapped_column(String(32), nullable=False)
+    capacity_liters: Mapped[int] = mapped_column(Integer, nullable=False)
+    tank_cap_liters: Mapped[int] = mapped_column(Integer, default=40_000)
+    before_pct: Mapped[str] = mapped_column(Numeric(6, 2), nullable=False)
+    after_pct: Mapped[str] = mapped_column(Numeric(6, 2), nullable=False)
+    expected_pct_gain: Mapped[Optional[str]] = mapped_column(Numeric(8, 3))
+    actual_pct_gain: Mapped[Optional[str]] = mapped_column(Numeric(8, 3))
+    net_liters_added: Mapped[Optional[int]] = mapped_column(Integer)
+    is_short_delivery: Mapped[bool] = mapped_column(Boolean, default=False)
+    cost_amount: Mapped[str] = mapped_column(Numeric(12, 2), default="0")
+    tanker_photo_url: Mapped[str] = mapped_column(Text, nullable=False)
+    vehicle_photo_url: Mapped[str] = mapped_column(Text, nullable=False)
+    before_level_photo_url: Mapped[str] = mapped_column(Text, nullable=False)
+    after_level_photo_url: Mapped[str] = mapped_column(Text, nullable=False)
+    verified_by: Mapped[Optional[str]] = mapped_column(String(80))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class HotelPmsExpenditureLedger(Base):
+    __tablename__ = "hotel_pms_expenditure_ledger"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    property_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("hotel_properties.id", ondelete="CASCADE"), nullable=False
+    )
+    source_type: Mapped[str] = mapped_column(String(32), nullable=False)
+    source_ref_id: Mapped[Optional[uuid.UUID]] = mapped_column(UUID(as_uuid=True))
+    occurred_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    item_label: Mapped[str] = mapped_column(String(240), nullable=False)
+    item_name: Mapped[Optional[str]] = mapped_column(String(160))
+    department: Mapped[str] = mapped_column(String(80), nullable=False)
+    quantity: Mapped[str] = mapped_column(Numeric(12, 2), default="1")
+    unit_rate: Mapped[str] = mapped_column(Numeric(12, 2), default="0")
+    total_amount: Mapped[str] = mapped_column(Numeric(12, 2), default="0")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class HotelPmsInventoryItem(Base):
+    __tablename__ = "hotel_pms_inventory_item"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    property_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("hotel_properties.id", ondelete="CASCADE"), nullable=False
+    )
+    external_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    section: Mapped[str] = mapped_column(String(16), nullable=False)
+    category: Mapped[str] = mapped_column(String(120), default="")
+    item_name: Mapped[str] = mapped_column(String(200), nullable=False)
+    unit: Mapped[str] = mapped_column(String(32), default="Pcs")
+    unit_cost: Mapped[str] = mapped_column(Numeric(12, 2), default="0")
+    qty_in_store: Mapped[int] = mapped_column(Integer, default=0)
+    qty_in_use: Mapped[int] = mapped_column(Integer, default=0)
+    qty_in_washing: Mapped[int] = mapped_column(Integer, default=0)
+    qty_damaged: Mapped[int] = mapped_column(Integer, default=0)
+    total_master: Mapped[int] = mapped_column(Integer, default=0)
+    reorder_level: Mapped[int] = mapped_column(Integer, default=0)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
+
+
+class HotelPmsInventoryLedger(Base):
+    __tablename__ = "hotel_pms_inventory_ledger"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    property_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("hotel_properties.id", ondelete="CASCADE"), nullable=False
+    )
+    item_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("hotel_pms_inventory_item.id", ondelete="CASCADE"), nullable=False
+    )
+    action_type: Mapped[str] = mapped_column(String(32), nullable=False)
+    quantity: Mapped[int] = mapped_column(Integer, nullable=False)
+    unit_price: Mapped[str] = mapped_column(Numeric(12, 2), default="0")
+    total_expense: Mapped[str] = mapped_column(Numeric(12, 2), default="0")
+    note: Mapped[Optional[str]] = mapped_column(Text)
+    from_bucket: Mapped[Optional[str]] = mapped_column(String(16))
+    to_bucket: Mapped[Optional[str]] = mapped_column(String(16))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
 class HotelEmployee(Base):
     __tablename__ = "hotel_employees"
 

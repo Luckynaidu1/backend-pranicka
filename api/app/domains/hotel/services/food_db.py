@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import json
-import re
 import secrets
 import uuid
 from datetime import date, datetime, timezone
@@ -16,8 +15,6 @@ from sqlalchemy.orm import Session
 from app.db.models.hotel import HotelFoodGuestCheckout, HotelFoodOrder, HotelFoodQrToken, HotelProperty
 
 OrderStatus = Literal["placed", "preparing", "served", "cancelled"]
-
-_DEMO_ROOM_ID = re.compile(r"^(blr|goa|mum)-r-", re.IGNORECASE)
 
 _APP_ROOT = Path(__file__).resolve().parents[4]
 _LEGACY_QR_FILE = _APP_ROOT / "var" / "local" / "hotel-food-qr-tokens.json"
@@ -299,6 +296,7 @@ def list_kitchen_orders(
     db: Session,
     organization_id: uuid.UUID,
     property_external_id: str,
+    property_id: uuid.UUID,
     *,
     include_legacy: bool,
 ) -> list[dict[str, Any]]:
@@ -306,8 +304,7 @@ def list_kitchen_orders(
     active = ("placed", "preparing")
     rows = db.scalars(
         select(HotelFoodOrder).where(
-            HotelFoodOrder.organization_id == organization_id,
-            HotelFoodOrder.property_external_id == property_external_id,
+            HotelFoodOrder.property_id == property_id,
             HotelFoodOrder.status.in_(active),
         )
     ).all()

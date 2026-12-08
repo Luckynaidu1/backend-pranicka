@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import uuid
+from datetime import date as date_type
 from typing import Any, Optional
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, UploadFile
@@ -20,7 +21,13 @@ from app.domains.hotel.services.errors import (
     HotelValidationError,
     map_hotel_error,
 )
-from app.domains.hotel.services.guest_invites import complete_guest_book_via_invite, create_hotel_guest_invite, get_public_guest_invite
+from app.domains.hotel.services.guest_invites import (
+    complete_guest_book_via_invite,
+    create_hotel_guest_invite,
+    get_public_guest_invite,
+    guest_invite_razorpay_create_order,
+    guest_invite_razorpay_verify_payment,
+)
 from app.domains.hotel.services.food_menu import (
     create_menu_category,
     create_menu_menu_category,
@@ -56,6 +63,18 @@ from app.domains.hotel.services.food_qr_sessions import (
 from app.domains.hotel.services.id_proof import store_id_proof_binary_upload
 from app.infrastructure.storage.s3 import content_disposition_attachment
 from app.domains.hotel.services import reservations as res_svc
+from app.domains.hotel.services.pms_store_ops import (
+    create_inventory_item,
+    get_inventory_item,
+    create_water_tanker,
+    expenditure_summary,
+    list_inventory_alerts,
+    list_inventory_items,
+    list_water_tankers,
+    move_inventory_item,
+    update_inventory_item,
+    delete_inventory_item,
+)
 from app.domains.hotel.services.screens import get_hotel_screen_payload
 from app.domains.hotel.services.staff import (
     create_employee,
@@ -80,6 +99,7 @@ from app.domains.hotel.schemas import (
     CategoryBody,
     EmployeeLoginBody,
     GuestBookCompleteBody,
+    GuestInviteRazorpayCreateOrderBody,
     GuestUpsertBody,
     GuestInviteBody,
     FoodGuestOrderBody,
@@ -91,6 +111,8 @@ from app.domains.hotel.schemas import (
     FoodPosOrderBody,
     FoodRazorpayCreateOrderBody,
     FoodRazorpayVerifyBody,
+    HotelRazorpayCreateOrderBody,
+    HotelRazorpayVerifyBody,
     FoodQrSessionBody,
     FoodQrTokenBody,
     HousekeepingCompleteBody,
@@ -98,6 +120,10 @@ from app.domains.hotel.schemas import (
     MultiReservationBody,
     PaymentBody,
     PropertyBody,
+    PmsInventoryItemCreateBody,
+    PmsInventoryItemPatchBody,
+    PmsInventoryMoveBody,
+    PmsWaterTankerCreateBody,
     PropertyPatchBody,
     RoomBody,
     StaffRoleBody,
@@ -337,13 +363,50 @@ def guest_invite_complete(
     token: str,
     body: GuestBookCompleteBody,
     db: Session = Depends(get_db),
+    settings: Settings = Depends(get_settings),
 ) -> dict:
     try:
-        return complete_guest_book_via_invite(db, token, body.model_dump())
+        return complete_guest_book_via_invite(db, token, body.model_dump(), settings=settings)
     except HotelNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except (HotelConflictError, HotelValidationError, ValueError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@public_router.post("/guest-invites/{token}/razorpay/create-order")
+def guest_invite_razorpay_create(
+    token: str,
+    body: GuestInviteRazorpayCreateOrderBody,
+    db: Session = Depends(get_db),
+    settings: Settings = Depends(get_settings),
+) -> dict:
+    try:
+        return guest_invite_razorpay_create_order(db, token, body.model_dump(), settings)
+    except HTTPException:
+        raise
+    except HotelValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except ValueError as exc:
+        msg = str(exc)
+        if msg == "Invite not found":
+            raise HTTPException(
+                status_code=404,
+                detail="Booking link not found — ask reception to generate a new QR or WhatsApp link.",
+            ) from exc
+        raise HTTPException(status_code=404, detail=msg) from exc
+
+
+@public_router.post("/guest-invites/{token}/razorpay/verify-payment")
+def guest_invite_razorpay_verify(
+    token: str,
+    body: FoodRazorpayVerifyBody,
+    db: Session = Depends(get_db),
+    settings: Settings = Depends(get_settings),
+) -> dict:
+    try:
+        return guest_invite_razorpay_verify_payment(db, token, body.model_dump(), settings)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
 
 
 @router.get("/properties/{property_id}/food-menu")
@@ -636,11 +699,8 @@ def kitchen_food_orders(
     prop = _property_or_404(db, auth, property_id)
     if not prop.food_service_enabled:
         raise HTTPException(status_code=400, detail="Food service is not enabled for this property")
-    org_id = str(_org_id(auth))
     return {
-        "orders": list_kitchen_food_orders(
-            db, org_id, prop.external_id, include_legacy=include_legacy
-        ),
+        "orders": list_kitchen_food_orders(db, prop.id, include_legacy=include_legacy),
         "propertyId": prop.external_id,
         "propertyName": prop.name,
     }
@@ -696,7 +756,11 @@ def kitchen_food_order_status(
 
 @router.get("/properties")
 def properties_list(db: Session = Depends(get_db), auth: AuthContext = Depends(require_hotel_auth)) -> dict:
-    return {"properties": ops.list_hotel_properties(db, _org_id(auth))}
+    props = ops.list_hotel_properties(db, _org_id(auth))
+    if auth.principal == "hotel_employee" and auth.hotel_property_id:
+        branch = auth.hotel_property_id
+        props = [p for p in props if p.get("id") == branch or p.get("externalId") == branch]
+    return {"properties": props}
 
 
 
@@ -726,6 +790,247 @@ def property_patch(
     prop = _property_or_404(db, auth, property_id)
     try:
         return ops.update_hotel_property_settings(db, prop, body.model_dump(exclude_unset=True))
+    except Exception as exc:
+        _handle(exc)
+    raise AssertionError("unreachable")
+
+
+@router.get("/properties/{property_id}/pms/water-tankers")
+def pms_water_tankers_list(
+    property_id: str,
+    date: Optional[str] = Query(None, description="ISO date YYYY-MM-DD; single-day shortcut"),
+    date_from: Optional[str] = Query(None, description="Range start YYYY-MM-DD (use date_to as well)"),
+    date_to: Optional[str] = Query(None, description="Range end YYYY-MM-DD"),
+    recent_days: int = Query(30, ge=1, le=90, description="Used when date/range omitted"),
+    search: Optional[str] = Query(None, description="Vendor or vehicle number substring"),
+    db: Session = Depends(get_db),
+    auth: AuthContext = Depends(require_hotel_auth),
+) -> dict:
+    prop = _property_or_404(db, auth, property_id)
+    range_start: Optional[date_type] = None
+    range_end: Optional[date_type] = None
+    if date_from:
+        try:
+            range_start = date_type.fromisoformat(date_from[:10])
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail="Invalid date_from") from exc
+    if date_to:
+        try:
+            range_end = date_type.fromisoformat(date_to[:10])
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail="Invalid date_to") from exc
+    try:
+        if range_start is not None and range_end is not None:
+            return list_water_tankers(db, prop, date_from=range_start, date_to=range_end, search=search)
+        if date:
+            day = date_type.fromisoformat(date[:10])
+            return list_water_tankers(db, prop, day=day, search=search)
+        return list_water_tankers(db, prop, day=None, recent_days=recent_days, search=search)
+    except HotelValidationError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="Invalid date") from exc
+    except Exception as exc:
+        _handle(exc)
+    raise AssertionError("unreachable")
+
+
+@router.post("/properties/{property_id}/pms/water-tankers", status_code=201)
+def pms_water_tankers_create(
+    property_id: str,
+    body: PmsWaterTankerCreateBody,
+    db: Session = Depends(get_db),
+    auth: AuthContext = Depends(require_hotel_auth),
+) -> dict:
+    forbid_viewer_mutations(auth)
+    prop = _property_or_404(db, auth, property_id)
+    payload = body.model_dump()
+    if payload["after_pct"] <= payload["before_pct"]:
+        raise HTTPException(status_code=422, detail="after_pct must be greater than before_pct")
+    try:
+        return create_water_tanker(db, prop, payload)
+    except HotelValidationError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except Exception as exc:
+        _handle(exc)
+    raise AssertionError("unreachable")
+
+
+@router.get("/properties/{property_id}/pms/inventory/items")
+def pms_inventory_items_list(
+    property_id: str,
+    section: Optional[str] = Query(None, description="LINEN or STORE"),
+    search: Optional[str] = Query(None),
+    category: Optional[str] = Query(None, description="Category name or omit/ALL for all"),
+    activity_from: Optional[str] = Query(None, description="Activity range start YYYY-MM-DD"),
+    activity_to: Optional[str] = Query(None, description="Activity range end YYYY-MM-DD"),
+    include_activity: bool = Query(False),
+    db: Session = Depends(get_db),
+    auth: AuthContext = Depends(require_hotel_auth),
+) -> dict:
+    prop = _property_or_404(db, auth, property_id)
+    act_start: Optional[date_type] = None
+    act_end: Optional[date_type] = None
+    if activity_from:
+        try:
+            act_start = date_type.fromisoformat(activity_from[:10])
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail="Invalid from date") from exc
+    if activity_to:
+        try:
+            act_end = date_type.fromisoformat(activity_to[:10])
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail="Invalid to date") from exc
+    try:
+        return list_inventory_items(
+            db,
+            prop,
+            section=section,
+            search=search,
+            category=category,
+            activity_from=act_start,
+            activity_to=act_end,
+            include_activity=include_activity,
+        )
+    except HotelValidationError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except Exception as exc:
+        _handle(exc)
+    raise AssertionError("unreachable")
+
+
+@router.post("/properties/{property_id}/pms/inventory/items", status_code=201)
+def pms_inventory_items_create(
+    property_id: str,
+    body: PmsInventoryItemCreateBody,
+    db: Session = Depends(get_db),
+    auth: AuthContext = Depends(require_hotel_auth),
+) -> dict:
+    forbid_viewer_mutations(auth)
+    prop = _property_or_404(db, auth, property_id)
+    try:
+        return create_inventory_item(db, prop, body.model_dump())
+    except HotelValidationError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except Exception as exc:
+        _handle(exc)
+    raise AssertionError("unreachable")
+
+
+@router.get("/properties/{property_id}/pms/inventory/items/{item_id}")
+def pms_inventory_item_get(
+    property_id: str,
+    item_id: str,
+    db: Session = Depends(get_db),
+    auth: AuthContext = Depends(require_hotel_auth),
+) -> dict:
+    prop = _property_or_404(db, auth, property_id)
+    try:
+        return get_inventory_item(db, prop, item_id)
+    except HotelValidationError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@router.patch("/properties/{property_id}/pms/inventory/items/{item_id}")
+def pms_inventory_item_patch(
+    property_id: str,
+    item_id: str,
+    body: PmsInventoryItemPatchBody,
+    db: Session = Depends(get_db),
+    auth: AuthContext = Depends(require_hotel_auth),
+) -> dict:
+    forbid_viewer_mutations(auth)
+    prop = _property_or_404(db, auth, property_id)
+    payload = body.model_dump(exclude_unset=True)
+    if not payload:
+        raise HTTPException(status_code=422, detail="No fields to update")
+    try:
+        return update_inventory_item(db, prop, item_id, payload)
+    except HotelValidationError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except Exception as exc:
+        _handle(exc)
+    raise AssertionError("unreachable")
+
+
+@router.delete("/properties/{property_id}/pms/inventory/items/{item_id}")
+def pms_inventory_item_delete(
+    property_id: str,
+    item_id: str,
+    db: Session = Depends(get_db),
+    auth: AuthContext = Depends(require_hotel_auth),
+) -> dict:
+    forbid_viewer_mutations(auth)
+    prop = _property_or_404(db, auth, property_id)
+    try:
+        return delete_inventory_item(db, prop, item_id)
+    except HotelValidationError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except Exception as exc:
+        _handle(exc)
+    raise AssertionError("unreachable")
+
+
+@router.post("/properties/{property_id}/pms/inventory/items/{item_id}/move")
+def pms_inventory_item_move(
+    property_id: str,
+    item_id: str,
+    body: PmsInventoryMoveBody,
+    db: Session = Depends(get_db),
+    auth: AuthContext = Depends(require_hotel_auth),
+) -> dict:
+    forbid_viewer_mutations(auth)
+    prop = _property_or_404(db, auth, property_id)
+    try:
+        return move_inventory_item(db, prop, item_id, body.model_dump())
+    except HotelValidationError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except Exception as exc:
+        _handle(exc)
+    raise AssertionError("unreachable")
+
+
+@router.get("/properties/{property_id}/pms/inventory/alerts")
+def pms_inventory_alerts(
+    property_id: str,
+    db: Session = Depends(get_db),
+    auth: AuthContext = Depends(require_hotel_auth),
+) -> dict:
+    prop = _property_or_404(db, auth, property_id)
+    return list_inventory_alerts(db, prop)
+
+
+@router.get("/properties/{property_id}/pms/expenditure/summary")
+def pms_expenditure_summary(
+    property_id: str,
+    date_from: Optional[str] = Query(None, description="Range start YYYY-MM-DD"),
+    date_to: Optional[str] = Query(None, description="Range end YYYY-MM-DD"),
+    legacy_from: Optional[str] = Query(None, alias="from"),
+    legacy_to: Optional[str] = Query(None, alias="to"),
+    item: Optional[list[str]] = Query(None, description="Repeat for multiple exact ledger item labels"),
+    db: Session = Depends(get_db),
+    auth: AuthContext = Depends(require_hotel_auth),
+) -> dict:
+    prop = _property_or_404(db, auth, property_id)
+    today = date_type.today()
+    start = today.replace(day=1)
+    end = today
+    range_from = date_from or legacy_from
+    range_to = date_to or legacy_to
+    if range_from:
+        try:
+            start = date_type.fromisoformat(range_from[:10])
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail="Invalid from date") from exc
+    if range_to:
+        try:
+            end = date_type.fromisoformat(range_to[:10])
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail="Invalid to date") from exc
+    try:
+        return expenditure_summary(db, prop, date_from=start, date_to=end, items=item)
+    except HotelValidationError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     except Exception as exc:
         _handle(exc)
     raise AssertionError("unreachable")
@@ -1104,6 +1409,46 @@ def payment_create(
     except Exception as exc:
         _handle(exc)
     raise AssertionError("unreachable")
+
+
+@router.post("/properties/{property_id}/razorpay/create-order")
+def hotel_razorpay_create_order(
+    property_id: str,
+    body: HotelRazorpayCreateOrderBody,
+    db: Session = Depends(get_db),
+    auth: AuthContext = Depends(require_hotel_auth),
+    settings: Settings = Depends(get_settings),
+) -> dict:
+    forbid_viewer_mutations(auth)
+    _property_or_404(db, auth, property_id)
+    amount_paise = int(round(float(body.amountInr) * 100))
+    if amount_paise < 100:
+        raise HTTPException(status_code=400, detail="Minimum payment is ₹1")
+    receipt = (body.receipt or f"chk_{property_id}")[:40]
+    return create_food_razorpay_order(
+        settings,
+        amount=amount_paise,
+        currency="INR",
+        receipt=receipt,
+    )
+
+
+@router.post("/properties/{property_id}/razorpay/verify-payment")
+def hotel_razorpay_verify_payment(
+    property_id: str,
+    body: HotelRazorpayVerifyBody,
+    db: Session = Depends(get_db),
+    auth: AuthContext = Depends(require_hotel_auth),
+    settings: Settings = Depends(get_settings),
+) -> dict:
+    forbid_viewer_mutations(auth)
+    _property_or_404(db, auth, property_id)
+    return verify_food_razorpay_payment(
+        settings,
+        razorpay_order_id=body.razorpay_order_id,
+        razorpay_payment_id=body.razorpay_payment_id,
+        razorpay_signature=body.razorpay_signature,
+    )
 
 
 

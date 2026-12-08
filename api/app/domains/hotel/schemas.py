@@ -84,6 +84,17 @@ class FoodRazorpayVerifyBody(BaseModel):
     razorpay_signature: str
 
 
+class HotelRazorpayCreateOrderBody(BaseModel):
+    amountInr: float = Field(gt=0)
+    receipt: Optional[str] = None
+
+
+class HotelRazorpayVerifyBody(BaseModel):
+    razorpay_order_id: str
+    razorpay_payment_id: str
+    razorpay_signature: str
+
+
 class FoodMenuReplaceBody(BaseModel):
     rows: list[dict[str, Any]] = Field(min_length=0)
 
@@ -131,6 +142,20 @@ class GuestBookCompleteBody(BaseModel):
     advancePaid: float = 0
     purposeOfVisit: Optional[str] = None
     specialRequests: Optional[str] = None
+    checkIn: Optional[str] = None
+    checkOut: Optional[str] = None
+    paymentMethod: Optional[str] = None
+    razorpay_order_id: Optional[str] = None
+    razorpay_payment_id: Optional[str] = None
+    razorpay_signature: Optional[str] = None
+
+
+class GuestInviteRazorpayCreateOrderBody(BaseModel):
+    amountInr: float = Field(gt=0)
+    guestsCount: int = Field(default=1, ge=1)
+    checkIn: Optional[str] = None
+    checkOut: Optional[str] = None
+    receipt: Optional[str] = None
 
 
 class GuestUpsertBody(BaseModel):
@@ -153,6 +178,60 @@ class PropertyBody(BaseModel):
     city: Optional[str] = None
     address: Optional[str] = None
     foodServiceEnabled: Optional[bool] = False
+
+
+class PmsTankerPhotosBody(BaseModel):
+    tanker_photo_url: str = Field(min_length=1)
+    vehicle_photo_url: str = Field(min_length=1)
+    before_level_photo_url: str = Field(min_length=1)
+    after_level_photo_url: str = Field(min_length=1)
+
+
+class PmsWaterTankerCreateBody(BaseModel):
+    arrival_time: str
+    vendor_name: str = Field(min_length=1, max_length=160)
+    vehicle_number: str = Field(min_length=1, max_length=32)
+    capacity_liters: int = Field(gt=0)
+    tank_cap_liters: int = Field(default=40_000, gt=0)
+    before_pct: float = Field(ge=0, le=100)
+    after_pct: float = Field(ge=0, le=100)
+    cost_amount: float = Field(ge=0)
+    verified_by: Optional[str] = None
+    photos: PmsTankerPhotosBody
+
+
+class PmsInventoryItemCreateBody(BaseModel):
+    section: str = Field(pattern="^(LINEN|STORE)$")
+    category: Optional[str] = None
+    item_name: str = Field(min_length=1, max_length=200)
+    unit: str = Field(default="Pcs", max_length=32)
+    unit_cost: float = Field(ge=0)
+    qty_in_store: int = Field(ge=0, default=0)
+    qty_in_use: int = Field(ge=0, default=0)
+    qty_in_washing: int = Field(ge=0, default=0)
+    qty_damaged: int = Field(ge=0, default=0)
+    reorder_level: int = Field(ge=0, default=5)
+    note: Optional[str] = None
+
+
+class PmsInventoryMoveBody(BaseModel):
+    action_type: str
+    quantity: int = Field(gt=0)
+    note: Optional[str] = None
+    source_bucket: Optional[str] = None
+    unit_cost: Optional[float] = Field(default=None, ge=0)
+
+
+class PmsInventoryItemPatchBody(BaseModel):
+    item_name: Optional[str] = Field(default=None, min_length=1, max_length=200)
+    category: Optional[str] = Field(default=None, max_length=120)
+    unit: Optional[str] = Field(default=None, max_length=32)
+    unit_cost: Optional[float] = Field(default=None, ge=0)
+    qty_in_store: Optional[int] = Field(default=None, ge=0)
+    qty_in_use: Optional[int] = Field(default=None, ge=0)
+    qty_in_washing: Optional[int] = Field(default=None, ge=0)
+    qty_damaged: Optional[int] = Field(default=None, ge=0)
+    adjust_note: Optional[str] = Field(default=None, max_length=500)
 
 
 class PropertyPatchBody(BaseModel):
