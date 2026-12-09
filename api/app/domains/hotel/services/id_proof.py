@@ -157,7 +157,10 @@ def persist_guest_id_proof_to_s3(
 ) -> None:
     """Upload ID bytes to S3 (pranika/dev/...) and replace payload with s3:// reference."""
     settings = get_settings()
-    if not settings.S3_ID_PROOF_ENABLED or not settings.AWS_S3_BUCKET.strip():
+    if (
+        not settings.S3_ID_PROOF_ENABLED
+        or not (settings.AWS_S3_BUCKET.strip() or settings.RAILWAY_S3_BUCKET.strip())
+    ):
         b64 = _raw_base64_from_body(body)
         if b64 and not is_s3_document_ref(_document_reference_from_body(body) or ""):
             mime_hint = (body.get("idProofDocumentMimeType") or "application/octet-stream").split(";")[0].strip()
@@ -228,7 +231,10 @@ def store_id_proof_binary_upload(
         raise HotelValidationError("ID document file name is required")
 
     settings = get_settings()
-    if not settings.S3_ID_PROOF_ENABLED or not settings.AWS_S3_BUCKET.strip():
+    if (
+        not settings.S3_ID_PROOF_ENABLED
+        or not (settings.AWS_S3_BUCKET.strip() or settings.RAILWAY_S3_BUCKET.strip())
+    ):
         raise HotelValidationError("ID document storage is not configured")
 
     try:

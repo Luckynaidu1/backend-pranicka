@@ -82,10 +82,24 @@ def s3_error_detail(exc: BaseException) -> str:
 
 
 @lru_cache
-def _boto3_client():
+def _boto3_client(bucket: str = ""):
     import boto3
 
     settings = get_settings()
+    use_railway = bool(
+        settings.RAILWAY_S3_ENDPOINT_URL.strip()
+        and settings.RAILWAY_S3_BUCKET.strip()
+        and bucket == settings.RAILWAY_S3_BUCKET
+    )
+    if use_railway:
+        return boto3.client(
+            "s3",
+            region_name=settings.RAILWAY_S3_REGION.strip() or settings.AWS_REGION,
+            endpoint_url=settings.RAILWAY_S3_ENDPOINT_URL.strip(),
+            aws_access_key_id=settings.RAILWAY_S3_ACCESS_KEY_ID,
+            aws_secret_access_key=settings.RAILWAY_S3_SECRET_ACCESS_KEY,
+        )
+
     region = settings.AWS_REGION
     if settings.AWS_PROFILE.strip():
         session = boto3.Session(profile_name=settings.AWS_PROFILE.strip())
@@ -107,7 +121,12 @@ def upload_id_proof_object(
 ) -> str:
     """Upload bytes; returns s3://bucket/key URI stored in the database."""
     settings = get_settings()
-    bucket = settings.AWS_S3_BUCKET
+    railway_bucket = settings.RAILWAY_S3_BUCKET.strip()
+    bucket = (
+        railway_bucket
+        if railway_bucket and settings.RAILWAY_S3_ENDPOINT_URL.strip()
+        else settings.AWS_S3_BUCKET
+    )
     prefix = normalize_s3_prefix(settings.AWS_S3_PREFIX)
     guest_part = guest_external_id or f"pending-{uuid.uuid4().hex[:12]}"
     safe = _safe_file_name(file_name)
@@ -117,7 +136,7 @@ def upload_id_proof_object(
         f"{_key_segment(guest_part, fallback='pending')}/"
         f"{uuid.uuid4().hex}-{safe}"
     )
-    client = _boto3_client()
+    client = _boto3_client(bucket)
     extra = {"ContentType": content_type or "application/octet-stream"}
     if settings.S3_ID_PROOF_SSE:
         extra["ServerSideEncryption"] = "AES256"
@@ -132,7 +151,7 @@ def get_s3_object_bytes(stored: str) -> bytes:
     if not parsed:
         raise ValueError("Invalid S3 URI")
     bucket, key = parsed
-    client = _boto3_client()
+    client = _boto3_client(bucket)
     resp = client.get_object(Bucket=bucket, Key=key)
     body = resp.get("Body")
     if body is None:
@@ -147,7 +166,7 @@ def presigned_get_url(stored: str, *, expires_seconds: Optional[int] = None) -> 
     bucket, key = parsed
     settings = get_settings()
     ttl = expires_seconds if expires_seconds is not None else settings.S3_ID_PROOF_PRESIGN_TTL_SECONDS
-    client = _boto3_client()
+    client = _boto3_client(bucket)
     return client.generate_presigned_url(
         "get_object",
         Params={"Bucket": bucket, "Key": key},
