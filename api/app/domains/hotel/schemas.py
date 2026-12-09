@@ -220,6 +220,10 @@ class PmsInventoryMoveBody(BaseModel):
     note: Optional[str] = None
     source_bucket: Optional[str] = None
     unit_cost: Optional[float] = Field(default=None, ge=0)
+    occurred_at: Optional[str] = Field(
+        default=None,
+        description="Activity date YYYY-MM-DD or ISO datetime (defaults to now)",
+    )
 
 
 class PmsInventoryItemPatchBody(BaseModel):
