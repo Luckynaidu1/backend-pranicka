@@ -31,9 +31,13 @@ def configure_logging() -> None:
     logging.basicConfig(
         level=level,
         format="%(asctime)s %(levelname)s [%(name)s] [rid=%(request_id)s] %(message)s",
-        stream=sys.stderr,
+        stream=sys.stdout,
         force=True,
     )
+    for logger_name in ("uvicorn.error", "uvicorn.access"):
+        for handler in logging.getLogger(logger_name).handlers:
+            if hasattr(handler, "setStream"):
+                handler.setStream(sys.stdout)
     root = logging.getLogger()
     for handler in root.handlers:
         handler.addFilter(RequestIdFilter())
