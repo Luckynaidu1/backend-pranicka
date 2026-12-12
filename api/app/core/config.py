@@ -118,6 +118,15 @@ class Settings(BaseSettings):
     S3_ID_PROOF_FALLBACK_ON_ERROR: bool = True
     AWS_PROFILE: str = ""
 
+    # Set DOCS_ENABLED=true to expose /docs even when ENVIRONMENT=production (e.g. a dev deploy).
+    DOCS_ENABLED: bool | None = None
+
+    @property
+    def docs_enabled(self) -> bool:
+        if self.DOCS_ENABLED is not None:
+            return self.DOCS_ENABLED
+        return not self.is_production
+
     @property
     def is_production(self) -> bool:
         return self.ENVIRONMENT == "production"

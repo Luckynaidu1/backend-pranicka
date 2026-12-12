@@ -67,7 +67,7 @@ def create_app() -> FastAPI:
     app = FastAPI(
         title="Enterprise Platform API",
         version="3.0.0",
-        docs_url="/docs" if not settings.is_production else None,
+        docs_url="/docs" if settings.docs_enabled else None,
         redoc_url=None,
         lifespan=lifespan,
     )
