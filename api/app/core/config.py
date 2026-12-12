@@ -104,6 +104,12 @@ class Settings(BaseSettings):
     AWS_ACCESS_KEY_ID: str = ""
     AWS_SECRET_ACCESS_KEY: str = ""
     AWS_S3_BUCKET: str = "pranika"
+    # Optional Railway Object Storage target. Legacy AWS objects remain readable.
+    RAILWAY_S3_ENDPOINT_URL: str = ""
+    RAILWAY_S3_REGION: str = ""
+    RAILWAY_S3_BUCKET: str = ""
+    RAILWAY_S3_ACCESS_KEY_ID: str = ""
+    RAILWAY_S3_SECRET_ACCESS_KEY: str = ""
     AWS_S3_PREFIX: str = "dev/"
     S3_ID_PROOF_ENABLED: bool = True
     S3_ID_PROOF_SSE: bool = False
@@ -111,6 +117,15 @@ class Settings(BaseSettings):
     # If S3 upload fails (e.g. missing creds locally), store document in DB as data URL.
     S3_ID_PROOF_FALLBACK_ON_ERROR: bool = True
     AWS_PROFILE: str = ""
+
+    # Set DOCS_ENABLED=true to expose /docs even when ENVIRONMENT=production (e.g. a dev deploy).
+    DOCS_ENABLED: bool | None = None
+
+    @property
+    def docs_enabled(self) -> bool:
+        if self.DOCS_ENABLED is not None:
+            return self.DOCS_ENABLED
+        return not self.is_production
 
     @property
     def is_production(self) -> bool:

@@ -39,6 +39,25 @@ def _money(v: Any) -> float:
     return float(v) if v is not None else 0.0
 
 
+def _parse_move_occurred_at(body: Mapping[str, Any], fallback: datetime) -> datetime:
+    raw = body.get("occurred_at") or body.get("activity_date") or body.get("activityDate")
+    if raw is None:
+        return fallback
+    text = str(raw).strip()
+    if not text:
+        return fallback
+    try:
+        if len(text) <= 10:
+            d = date.fromisoformat(text[:10])
+            return datetime.combine(d, time(12, 0), tzinfo=IST).astimezone(timezone.utc)
+        if text.endswith("Z"):
+            text = text[:-1] + "+00:00"
+        dt = datetime.fromisoformat(text)
+        return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+    except ValueError as exc:
+        raise HotelValidationError("occurred_at must be ISO date YYYY-MM-DD or datetime") from exc
+
+
 _EXPENDITURE_LABEL_SUFFIXES = (" (Initial stock)", " (Restock)", " (Refill)")
 
 
@@ -844,7 +863,7 @@ def move_inventory_item(db: Session, property: HotelProperty, item_external_id: 
     note = str(body.get("note") or "Movement")[:500]
     source_bucket = str(body.get("source_bucket") or "").strip().upper() or None
 
-    now = datetime.now(timezone.utc)
+    occurred_at = _parse_move_occurred_at(body, datetime.now(timezone.utc))
     try:
         item = _load_item_for_update(db, property, item_external_id)
         from_b: Optional[str] = None
@@ -890,6 +909,7 @@ def move_inventory_item(db: Session, property: HotelProperty, item_external_id: 
                     note=note,
                     from_bucket="ACTIVE",
                     to_bucket="DAMAGED",
+                    created_at=occurred_at,
                 )
                 db.add(leg)
                 db.commit()
@@ -930,6 +950,7 @@ def move_inventory_item(db: Session, property: HotelProperty, item_external_id: 
                 note=note,
                 from_bucket="WASHING",
                 to_bucket="STORE",
+                created_at=occurred_at,
             )
             db.add(leg)
             db.add(
@@ -937,7 +958,7 @@ def move_inventory_item(db: Session, property: HotelProperty, item_external_id: 
                     property_id=property.id,
                     source_type="INVENTORY_RESTOCK",
                     source_ref_id=item.id,
-                    occurred_at=now,
+                    occurred_at=occurred_at,
                     item_label=item.item_name,
                     item_name=item.item_name,
                     department=item.category,
@@ -967,6 +988,7 @@ def move_inventory_item(db: Session, property: HotelProperty, item_external_id: 
                 total_expense=expense,
                 note=note,
                 to_bucket="STORE",
+                created_at=occurred_at,
             )
             db.add(leg)
             db.add(
@@ -974,7 +996,7 @@ def move_inventory_item(db: Session, property: HotelProperty, item_external_id: 
                     property_id=property.id,
                     source_type="INVENTORY_RESTOCK",
                     source_ref_id=item.id,
-                    occurred_at=now,
+                    occurred_at=occurred_at,
                     item_label=item.item_name,
                     item_name=item.item_name,
                     department=item.category,
@@ -1006,6 +1028,7 @@ def move_inventory_item(db: Session, property: HotelProperty, item_external_id: 
             note=note,
             from_bucket=from_b,
             to_bucket=to_b,
+            created_at=occurred_at,
         )
         db.add(leg)
         db.commit()

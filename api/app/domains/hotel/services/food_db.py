@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import re
 import secrets
 import uuid
 from datetime import date, datetime, timezone
@@ -15,6 +16,8 @@ from sqlalchemy.orm import Session
 from app.db.models.hotel import HotelFoodGuestCheckout, HotelFoodOrder, HotelFoodQrToken, HotelProperty
 
 OrderStatus = Literal["placed", "preparing", "served", "cancelled"]
+
+_DEMO_ROOM_ID = re.compile(r"^(blr|goa|mum)-r-", re.IGNORECASE)
 
 _APP_ROOT = Path(__file__).resolve().parents[4]
 _LEGACY_QR_FILE = _APP_ROOT / "var" / "local" / "hotel-food-qr-tokens.json"

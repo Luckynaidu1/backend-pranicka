@@ -864,6 +864,8 @@ def pms_inventory_items_list(
     category: Optional[str] = Query(None, description="Category name or omit/ALL for all"),
     activity_from: Optional[str] = Query(None, description="Activity range start YYYY-MM-DD"),
     activity_to: Optional[str] = Query(None, description="Activity range end YYYY-MM-DD"),
+    date_from: Optional[str] = Query(None, description="Alias for activity_from (ops period bar)"),
+    date_to: Optional[str] = Query(None, description="Alias for activity_to (ops period bar)"),
     include_activity: bool = Query(False),
     db: Session = Depends(get_db),
     auth: AuthContext = Depends(require_hotel_auth),
@@ -871,14 +873,16 @@ def pms_inventory_items_list(
     prop = _property_or_404(db, auth, property_id)
     act_start: Optional[date_type] = None
     act_end: Optional[date_type] = None
-    if activity_from:
+    range_from = activity_from or date_from
+    range_to = activity_to or date_to
+    if range_from:
         try:
-            act_start = date_type.fromisoformat(activity_from[:10])
+            act_start = date_type.fromisoformat(range_from[:10])
         except ValueError as exc:
             raise HTTPException(status_code=400, detail="Invalid from date") from exc
-    if activity_to:
+    if range_to:
         try:
-            act_end = date_type.fromisoformat(activity_to[:10])
+            act_end = date_type.fromisoformat(range_to[:10])
         except ValueError as exc:
             raise HTTPException(status_code=400, detail="Invalid to date") from exc
     try:

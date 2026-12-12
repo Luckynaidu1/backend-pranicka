@@ -52,6 +52,11 @@ interface Env {
   AWS_ACCESS_KEY_ID?: string;
   AWS_SECRET_ACCESS_KEY?: string;
   AWS_S3_BUCKET?: string;
+  RAILWAY_S3_ENDPOINT_URL?: string;
+  RAILWAY_S3_REGION?: string;
+  RAILWAY_S3_ACCESS_KEY_ID?: string;
+  RAILWAY_S3_SECRET_ACCESS_KEY?: string;
+  RAILWAY_S3_BUCKET?: string;
   AWS_S3_PREFIX?: string;
   S3_ID_PROOF_ENABLED?: string;
   S3_ID_PROOF_SSE?: string;
