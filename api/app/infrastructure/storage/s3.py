@@ -3,11 +3,12 @@ from __future__ import annotations
 
 import base64
 import logging
+import os
 import re
 import uuid
 from functools import lru_cache
 from typing import Optional
-from urllib.parse import quote
+from urllib.parse import quote, urlparse
 
 from app.core.config import get_settings
 
@@ -81,28 +82,59 @@ def s3_error_detail(exc: BaseException) -> str:
     return f"{name}: {exc}"
 
 
+def _clear_blank_aws_profile_env() -> None:
+    """Drop empty/whitespace AWS_PROFILE vars; botocore treats "" as a profile named '' and raises
+    "The config profile () could not be found" even when explicit credentials are passed."""
+    for name in ("AWS_PROFILE", "AWS_DEFAULT_PROFILE"):
+        value = os.environ.get(name)
+        if value is not None and not value.strip():
+            os.environ.pop(name, None)
+            logger.info("Removed blank %s from environment before creating S3 client", name)
+
+
+def railway_s3_configured(settings=None) -> bool:
+    """Railway Object Storage is used whenever both bucket and endpoint are set."""
+    settings = settings or get_settings()
+    return bool(settings.RAILWAY_S3_BUCKET.strip() and settings.RAILWAY_S3_ENDPOINT_URL.strip())
+
+
+def _resolve_bucket(settings) -> str:
+    if railway_s3_configured(settings):
+        return settings.RAILWAY_S3_BUCKET.strip()
+    return settings.AWS_S3_BUCKET.strip()
+
+
 @lru_cache
 def _boto3_client(bucket: str = ""):
     import boto3
 
     settings = get_settings()
-    use_railway = bool(
-        settings.RAILWAY_S3_ENDPOINT_URL.strip()
-        and settings.RAILWAY_S3_BUCKET.strip()
-        and bucket == settings.RAILWAY_S3_BUCKET
-    )
-    if use_railway:
+    _clear_blank_aws_profile_env()
+
+    if railway_s3_configured(settings) and bucket.strip() == settings.RAILWAY_S3_BUCKET.strip():
+        endpoint = settings.RAILWAY_S3_ENDPOINT_URL.strip()
+        region = settings.RAILWAY_S3_REGION.strip() or settings.AWS_REGION
+        if not (settings.RAILWAY_S3_ACCESS_KEY_ID.strip() and settings.RAILWAY_S3_SECRET_ACCESS_KEY.strip()):
+            logger.warning("Railway S3 credentials are not set (RAILWAY_S3_ACCESS_KEY_ID/SECRET_ACCESS_KEY)")
+        logger.info(
+            "S3 client: backend=railway bucket=%s endpoint_host=%s region=%s",
+            bucket,
+            urlparse(endpoint).netloc or "?",
+            region,
+        )
         return boto3.client(
             "s3",
-            region_name=settings.RAILWAY_S3_REGION.strip() or settings.AWS_REGION,
-            endpoint_url=settings.RAILWAY_S3_ENDPOINT_URL.strip(),
-            aws_access_key_id=settings.RAILWAY_S3_ACCESS_KEY_ID,
-            aws_secret_access_key=settings.RAILWAY_S3_SECRET_ACCESS_KEY,
+            region_name=region,
+            endpoint_url=endpoint,
+            aws_access_key_id=settings.RAILWAY_S3_ACCESS_KEY_ID.strip(),
+            aws_secret_access_key=settings.RAILWAY_S3_SECRET_ACCESS_KEY.strip(),
         )
 
     region = settings.AWS_REGION
-    if settings.AWS_PROFILE.strip():
-        session = boto3.Session(profile_name=settings.AWS_PROFILE.strip())
+    profile = (settings.AWS_PROFILE or "").strip()
+    logger.info("S3 client: backend=aws bucket=%s region=%s profile_set=%s", bucket, region, bool(profile))
+    if profile:
+        session = boto3.Session(profile_name=profile)
         return session.client("s3", region_name=region)
     kwargs: dict = {"region_name": region}
     if settings.AWS_ACCESS_KEY_ID and settings.AWS_SECRET_ACCESS_KEY:
@@ -121,12 +153,7 @@ def upload_id_proof_object(
 ) -> str:
     """Upload bytes; returns s3://bucket/key URI stored in the database."""
     settings = get_settings()
-    railway_bucket = settings.RAILWAY_S3_BUCKET.strip()
-    bucket = (
-        railway_bucket
-        if railway_bucket and settings.RAILWAY_S3_ENDPOINT_URL.strip()
-        else settings.AWS_S3_BUCKET
-    )
+    bucket = _resolve_bucket(settings)
     prefix = normalize_s3_prefix(settings.AWS_S3_PREFIX)
     guest_part = guest_external_id or f"pending-{uuid.uuid4().hex[:12]}"
     safe = _safe_file_name(file_name)
@@ -136,11 +163,25 @@ def upload_id_proof_object(
         f"{_key_segment(guest_part, fallback='pending')}/"
         f"{uuid.uuid4().hex}-{safe}"
     )
-    client = _boto3_client(bucket)
+    try:
+        client = _boto3_client(bucket)
+    except Exception as exc:
+        logger.error("Could not create S3 client for bucket=%s: %s", bucket, s3_error_detail(exc))
+        raise
     extra = {"ContentType": content_type or "application/octet-stream"}
     if settings.S3_ID_PROOF_SSE:
         extra["ServerSideEncryption"] = "AES256"
-    client.put_object(Bucket=bucket, Key=object_key, Body=payload, **extra)
+    try:
+        client.put_object(Bucket=bucket, Key=object_key, Body=payload, **extra)
+    except Exception as exc:
+        logger.error(
+            "S3 put_object failed bucket=%s key=%s (%s): %s",
+            bucket,
+            object_key,
+            exc.__class__.__name__,
+            s3_error_detail(exc),
+        )
+        raise
     logger.info("Stored ID document s3://%s/%s (%d bytes)", bucket, object_key, len(payload))
     return f"s3://{bucket}/{object_key}"
 
