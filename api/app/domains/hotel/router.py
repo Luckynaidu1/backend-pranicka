@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import uuid
 from datetime import date as date_type
 from typing import Any, Optional
@@ -14,7 +15,10 @@ from app.core.config import Settings, get_settings
 from app.core.auth.deps import AuthContext, forbid_viewer_mutations, require_food_guest_auth
 from app.core.auth.hotel import require_hotel_auth
 from app.core.database import get_db
+from app.db.models.hotel import HotelProperty
 from app.domains.hotel.services import operations as ops
+from app.domains.hotel.services.booking_bill_image import render_booking_bill_image
+from app.domains.hotel.services.booking_bills import booking_bill, send_booking_bill_whatsapp
 from app.domains.hotel.services.errors import (
     HotelConflictError,
     HotelNotFoundError,
@@ -95,6 +99,7 @@ from app.domains.hotel.services.whatsapp import (
 )
 
 from app.domains.hotel.schemas import (
+    BookingBillWhatsAppBody,
     BookingBody,
     BookingExtendBody,
     CategoryBody,
@@ -1403,8 +1408,25 @@ def booking_check_out(
         raise
     if not ok:
         raise HTTPException(status_code=404, detail="Booking not found")
+    guest_bill_whatsapp = _send_checkout_bill(db, settings, prop, booking_id)
     owner_whatsapp = notify_booking_stay_event(db, settings, prop, booking_id, "check_out")
-    return {"ok": True, "ownerWhatsapp": owner_whatsapp}
+    return {"ok": True, "guestBillWhatsapp": guest_bill_whatsapp, "ownerWhatsapp": owner_whatsapp}
+
+
+def _send_checkout_bill(db: Session, settings: Settings, prop: HotelProperty, booking_id: str) -> dict:
+    try:
+        booking = ops._resolve_booking(db, prop.id, booking_id)
+        if not booking:
+            return {"sent": False, "reason": "send_failed"}
+        bill = booking_bill(db, prop, booking)
+        return send_booking_bill_whatsapp(settings, prop.external_id, bill)
+    except HotelValidationError:
+        return {"sent": False, "reason": "invalid_phone"}
+    except Exception as exc:
+        # Checkout has already committed. Clear a failed read transaction before the owner alert.
+        db.rollback()
+        logging.getLogger(__name__).warning("Checkout bill WhatsApp failed for booking %s (%s)", booking_id, type(exc).__name__)
+        return {"sent": False, "reason": "send_failed"}
 
 
 def _checkout_photo_content_type(content: bytes) -> str | None:
@@ -1415,6 +1437,63 @@ def _checkout_photo_content_type(content: bytes) -> str | None:
     if content.startswith(b"RIFF") and content[8:12] == b"WEBP":
         return "image/webp"
     return None
+
+
+def _stay_bill(db: Session, auth: AuthContext, property_id: str, booking_id: str) -> tuple[str, dict]:
+    prop = _property_or_404(db, auth, property_id)
+    booking = ops._resolve_booking(db, prop.id, booking_id)
+    if not booking:
+        raise HTTPException(status_code=404, detail="Booking not found")
+    try:
+        return prop.external_id, booking_bill(db, prop, booking)
+    except (HotelNotFoundError, HotelValidationError) as exc:
+        _handle(exc)
+        raise AssertionError("unreachable") from exc
+
+
+@router.get("/properties/{property_id}/bookings/{booking_id}/bill")
+def booking_bill_preview(
+    property_id: str,
+    booking_id: str,
+    db: Session = Depends(get_db),
+    auth: AuthContext = Depends(require_hotel_auth),
+) -> dict:
+    return _stay_bill(db, auth, property_id, booking_id)[1]
+
+
+@router.get("/properties/{property_id}/bookings/{booking_id}/bill/image")
+def booking_bill_image_download(
+    property_id: str,
+    booking_id: str,
+    db: Session = Depends(get_db),
+    auth: AuthContext = Depends(require_hotel_auth),
+) -> Response:
+    _, bill = _stay_bill(db, auth, property_id, booking_id)
+    return Response(
+        render_booking_bill_image(bill),
+        media_type="image/png",
+        headers={
+            "Cache-Control": "private, no-store",
+            "Content-Disposition": content_disposition_attachment(f"stay-bill-{bill['bookingId']}.png"),
+        },
+    )
+
+
+@router.post("/properties/{property_id}/bookings/{booking_id}/bill/whatsapp")
+def booking_bill_send_whatsapp(
+    property_id: str,
+    booking_id: str,
+    body: Optional[BookingBillWhatsAppBody] = None,
+    db: Session = Depends(get_db),
+    auth: AuthContext = Depends(require_hotel_auth),
+    settings: Settings = Depends(get_settings),
+) -> dict:
+    forbid_viewer_mutations(auth)
+    branch, bill = _stay_bill(db, auth, property_id, booking_id)
+    try:
+        return send_booking_bill_whatsapp(settings, branch, bill, to=body.to if body else None)
+    except (HotelValidationError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @router.get("/properties/{property_id}/bookings/{booking_id}/checkout-photos")

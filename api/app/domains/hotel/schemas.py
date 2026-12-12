@@ -22,6 +22,10 @@ class WhatsAppBody(BaseModel):
     message: str
 
 
+class BookingBillWhatsAppBody(BaseModel):
+    to: str = Field(min_length=1, max_length=40)
+
+
 class GuestInviteBody(BaseModel):
     roomId: str
     phone: str

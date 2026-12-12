@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from functools import lru_cache
-from typing import List, Literal
+from typing import List, Literal, Optional
 
 from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -119,7 +119,7 @@ class Settings(BaseSettings):
     AWS_PROFILE: str = ""
 
     # Set DOCS_ENABLED=true to expose /docs even when ENVIRONMENT=production (e.g. a dev deploy).
-    DOCS_ENABLED: bool | None = None
+    DOCS_ENABLED: Optional[bool] = None
 
     @property
     def docs_enabled(self) -> bool:

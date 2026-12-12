@@ -256,7 +256,7 @@ class BaileysSession {
     return this.getStatus();
   }
 
-  async sendText(to, message) {
+  async sendMessage(to, content) {
     if (!this.socket || this.phase !== 'open') {
       throw new Error('WhatsApp (Baileys) is not connected. Scan the QR in hotel settings first.');
     }
@@ -264,7 +264,7 @@ class BaileysSession {
     if (!recipient) throw new Error('Invalid WhatsApp number');
 
     const jid = `${recipient}@s.whatsapp.net`;
-    const result = await this.socket.sendMessage(jid, { text: message });
+    const result = await this.socket.sendMessage(jid, content);
     return { messageId: result?.key?.id ?? undefined };
   }
 }
@@ -310,5 +310,9 @@ export async function restartBaileys(sessionId = 'default') {
 }
 
 export async function sendBaileysText(sessionId, to, message) {
-  return getSession(sessionId).sendText(to, message);
+  return getSession(sessionId).sendMessage(to, { text: message });
+}
+
+export async function sendBaileysImage(sessionId, to, image) {
+  return getSession(sessionId).sendMessage(to, { image, mimetype: 'image/png' });
 }

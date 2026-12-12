@@ -452,10 +452,10 @@ def mark_checkout_payment_verified(
 
 
 def consume_verified_checkout(db: Session, session_id: str) -> Optional[HotelFoodGuestCheckout]:
-    row = db.get(HotelFoodGuestCheckout, session_id)
-    if not row or not row.payment_verified:
-        return None
-    return row
+    return db.scalars(select(HotelFoodGuestCheckout).where(
+        HotelFoodGuestCheckout.session_id == session_id,
+        HotelFoodGuestCheckout.payment_verified.is_(True),
+    ).with_for_update()).first()
 
 
 def cart_items_match(stored: list, submitted: list[dict[str, Any]]) -> bool:
