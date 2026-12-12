@@ -65,6 +65,37 @@ def get_public_guest_invite(db: Session, token: str) -> Optional[dict]:
     return public_invite_payload(db, invite)
 
 
+def submit_guest_check_in(db: Session, token: str, body: dict[str, Any]) -> dict[str, Any]:
+    invite = get_invite(db, token)
+    if not invite or invite.invite_kind != "check_in":
+        raise ValueError("Check-in invite not found")
+    if invite.status in ("guest_submitted", "completed"):
+        return {"status": invite.status, "guestId": invite.guest_external_id, "alreadySubmitted": True}
+
+    prop = ops.resolve_property_for_org(db, invite.organization_id, invite.property_external_id)
+    if not prop:
+        raise ValueError("Property not found")
+
+    guest_payload = {
+        "fullName": str(body["fullName"]).strip(),
+        "email": (body.get("email") or "").strip(),
+        "phone": str(body.get("phone") or invite.phone).strip(),
+        "idProofType": str(body.get("idProofType") or "").strip(),
+        "idProofNumber": str(body.get("idProofNumber") or "").strip(),
+        "address": str(body.get("address") or "").strip(),
+        "idProofDocumentName": body.get("idProofDocumentName"),
+        "idProofDocumentDataUrl": body.get("idProofDocumentDataUrl"),
+        "idProofDocumentBase64": body.get("idProofDocumentBase64"),
+        "idProofDocumentMimeType": body.get("idProofDocumentMimeType"),
+    }
+    validate_guest_id_proof_document(guest_payload, required=True)
+    guest = ops.upsert_hotel_guest(db, prop, guest_payload)
+    invite.guest_external_id = guest["id"]
+    invite.status = "guest_submitted"
+    db.commit()
+    return {"status": invite.status, "guestId": guest["id"], "alreadySubmitted": False}
+
+
 def guest_invite_razorpay_create_order(
     db: Session, token: str, body: dict[str, Any], settings: Settings
 ) -> dict[str, Any]:

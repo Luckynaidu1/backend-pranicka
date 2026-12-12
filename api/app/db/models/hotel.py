@@ -5,7 +5,7 @@ import uuid
 from datetime import date, datetime
 from typing import Any, Optional
 
-from sqlalchemy import Boolean, Date, DateTime, ForeignKey, Integer, Numeric, String, Text, func
+from sqlalchemy import Boolean, Date, DateTime, ForeignKey, Integer, LargeBinary, Numeric, String, Text, func
 from sqlalchemy.dialects.postgresql import ENUM, JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -178,6 +178,17 @@ class HotelBooking(Base):
     created_at: Mapped[date] = mapped_column(Date, nullable=False)
 
 
+class HotelCheckoutPhoto(Base):
+    __tablename__ = "hotel_checkout_photos"
+
+    booking_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("hotel_bookings.id", ondelete="CASCADE"), primary_key=True
+    )
+    position: Mapped[int] = mapped_column(Integer, primary_key=True)
+    content_type: Mapped[str] = mapped_column(String(32), nullable=False)
+    content: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
+
+
 class HotelPayment(Base):
     __tablename__ = "hotel_payments"
 
@@ -327,6 +338,7 @@ class HotelGuestInvite(Base):
     invite_kind: Mapped[str] = mapped_column(String(32), default="check_in")
     status: Mapped[str] = mapped_column(String(32), default="awaiting_guest")
     booking_external_id: Mapped[Optional[str]] = mapped_column(String(64))
+    guest_external_id: Mapped[Optional[str]] = mapped_column(String(64))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
 

@@ -24,6 +24,7 @@ from app.infrastructure.storage.s3 import (
 )
 from app.db.models.hotel import (
     HotelBooking,
+    HotelCheckoutPhoto,
     HotelGuest,
     HotelHousekeepingTask,
     HotelNotification,
@@ -567,16 +568,19 @@ def _resolve_room(db: Session, property_id: uuid.UUID, room_ref: str) -> Optiona
     return None
 
 
-def _resolve_booking(db: Session, property_id: uuid.UUID, booking_external: str) -> Optional[HotelBooking]:
+def _resolve_booking(
+    db: Session, property_id: uuid.UUID, booking_external: str, *, for_update: bool = False
+) -> Optional[HotelBooking]:
+    query = select(HotelBooking).where(HotelBooking.property_id == property_id)
+    if for_update:
+        query = query.with_for_update()
     row = db.scalars(
-        select(HotelBooking).where(
-            and_(HotelBooking.property_id == property_id, HotelBooking.external_id == booking_external)
-        )
+        query.where(HotelBooking.external_id == booking_external)
     ).first()
     if row:
         return row
     if _is_uuid(booking_external):
-        return db.get(HotelBooking, uuid.UUID(booking_external))
+        return db.scalars(query.where(HotelBooking.id == uuid.UUID(booking_external))).first()
     return None
 
 
@@ -741,13 +745,19 @@ def check_in_hotel_booking(db: Session, property: HotelProperty, booking_externa
     return True
 
 
-def check_out_hotel_booking(db: Session, property: HotelProperty, booking_external_id: str) -> bool:
-    booking = _resolve_booking(db, property.id, booking_external_id)
+def check_out_hotel_booking(
+    db: Session, property: HotelProperty, booking_external_id: str, *, photos: list[tuple[str, bytes]] | None = None
+) -> bool:
+    booking = _resolve_booking(db, property.id, booking_external_id, for_update=True)
     if not booking:
         return False
     if booking.status != "checked_in":
         raise HotelConflictError(f"Cannot check out booking with status {booking.status}")
     booking.status = "checked_out"
+    for position, (content_type, content) in enumerate(photos or [], start=1):
+        db.add(HotelCheckoutPhoto(
+            booking_id=booking.id, position=position, content_type=content_type, content=content
+        ))
     room = db.get(HotelRoom, booking.room_id)
     if room:
         room.status = "dirty"
@@ -764,6 +774,18 @@ def check_out_hotel_booking(db: Session, property: HotelProperty, booking_extern
         )
     db.commit()
     return True
+
+
+def list_checkout_photo_positions(db: Session, booking_id: uuid.UUID) -> list[int]:
+    return list(db.scalars(
+        select(HotelCheckoutPhoto.position)
+        .where(HotelCheckoutPhoto.booking_id == booking_id)
+        .order_by(HotelCheckoutPhoto.position)
+    ))
+
+
+def get_checkout_photo(db: Session, booking_id: uuid.UUID, position: int) -> HotelCheckoutPhoto | None:
+    return db.get(HotelCheckoutPhoto, (booking_id, position))
 
 
 def cancel_hotel_booking(db: Session, property: HotelProperty, booking_external_id: str) -> bool:

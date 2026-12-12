@@ -32,6 +32,21 @@ class GuestInviteBody(BaseModel):
     token: Optional[str] = None
 
 
+class GuestCheckInSubmissionBody(BaseModel):
+    fullName: str = Field(min_length=1, max_length=160)
+    phone: str = Field(min_length=1, max_length=32)
+    email: Optional[str] = ""
+    idProofType: str = Field(min_length=1, max_length=40)
+    idProofNumber: str = Field(min_length=1, max_length=64)
+    address: Optional[str] = ""
+    idProofDocumentName: Optional[str] = None
+    idProofDocumentDataUrl: Optional[str] = None
+    idProofDocumentBase64: Optional[str] = None
+    idProofDocumentMimeType: Optional[str] = None
+    purposeOfVisit: Optional[str] = None
+    guestsCount: int = Field(default=1, ge=1)
+
+
 class FoodQrTokenBody(BaseModel):
     propertyId: str
     roomId: str = Field(min_length=1)

@@ -36,6 +36,7 @@ def invite_to_api(row: HotelGuestInvite) -> dict[str, Any]:
         "status": row.status,
         "createdAt": row.created_at.isoformat() if row.created_at else "",
         "bookingId": row.booking_external_id,
+        "guestId": row.guest_external_id,
     }
 
 

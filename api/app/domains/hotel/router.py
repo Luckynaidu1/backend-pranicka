@@ -27,6 +27,7 @@ from app.domains.hotel.services.guest_invites import (
     get_public_guest_invite,
     guest_invite_razorpay_create_order,
     guest_invite_razorpay_verify_payment,
+    submit_guest_check_in,
 )
 from app.domains.hotel.services.food_menu import (
     create_menu_category,
@@ -99,6 +100,7 @@ from app.domains.hotel.schemas import (
     CategoryBody,
     EmployeeLoginBody,
     GuestBookCompleteBody,
+    GuestCheckInSubmissionBody,
     GuestInviteRazorpayCreateOrderBody,
     GuestUpsertBody,
     GuestInviteBody,
@@ -354,6 +356,18 @@ def guest_invite_public(token: str, db: Session = Depends(get_db)) -> dict:
     if not data:
         raise HTTPException(status_code=404, detail="Invite not found")
     return data
+
+
+@public_router.post("/guest-invites/{token}/submit-check-in")
+def guest_invite_submit_check_in(
+    token: str,
+    body: GuestCheckInSubmissionBody,
+    db: Session = Depends(get_db),
+) -> dict:
+    try:
+        return submit_guest_check_in(db, token, body.model_dump())
+    except (HotelNotFoundError, HotelValidationError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 
@@ -1361,14 +1375,29 @@ def booking_extend(
 def booking_check_out(
     property_id: str,
     booking_id: str,
+    photos: Optional[list[UploadFile]] = File(None),
     db: Session = Depends(get_db),
     auth: AuthContext = Depends(require_hotel_auth),
     settings: Settings = Depends(get_settings),
 ) -> dict:
     forbid_viewer_mutations(auth)
     prop = _property_or_404(db, auth, property_id)
+    if photos and len(photos) > 5:
+        raise HTTPException(status_code=422, detail="Upload up to 5 room photos.")
+
+    photo_data = []
+    max_photo_bytes = 5 * 1024 * 1024
+    for photo in photos or []:
+        content = photo.file.read(max_photo_bytes + 1)
+        if len(content) > max_photo_bytes:
+            raise HTTPException(status_code=413, detail="Each room photo must be 5 MB or smaller.")
+        content_type = _checkout_photo_content_type(content)
+        if content_type is None:
+            raise HTTPException(status_code=422, detail="Room photos must be JPEG, PNG or WebP images.")
+        photo_data.append((content_type, content))
+
     try:
-        ok = ops.check_out_hotel_booking(db, prop, booking_id)
+        ok = ops.check_out_hotel_booking(db, prop, booking_id, photos=photo_data)
     except Exception as exc:
         _handle(exc)
         raise
@@ -1376,6 +1405,55 @@ def booking_check_out(
         raise HTTPException(status_code=404, detail="Booking not found")
     owner_whatsapp = notify_booking_stay_event(db, settings, prop, booking_id, "check_out")
     return {"ok": True, "ownerWhatsapp": owner_whatsapp}
+
+
+def _checkout_photo_content_type(content: bytes) -> str | None:
+    if content.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if content.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if content.startswith(b"RIFF") and content[8:12] == b"WEBP":
+        return "image/webp"
+    return None
+
+
+@router.get("/properties/{property_id}/bookings/{booking_id}/checkout-photos")
+def checkout_photo_list(
+    property_id: str,
+    booking_id: str,
+    db: Session = Depends(get_db),
+    auth: AuthContext = Depends(require_hotel_auth),
+) -> dict:
+    prop = _property_or_404(db, auth, property_id)
+    booking = ops._resolve_booking(db, prop.id, booking_id)
+    if not booking:
+        raise HTTPException(status_code=404, detail="Booking not found")
+    return {"positions": ops.list_checkout_photo_positions(db, booking.id)}
+
+
+@router.get("/properties/{property_id}/bookings/{booking_id}/checkout-photos/{position}")
+def checkout_photo_download(
+    property_id: str,
+    booking_id: str,
+    position: int,
+    db: Session = Depends(get_db),
+    auth: AuthContext = Depends(require_hotel_auth),
+) -> Response:
+    prop = _property_or_404(db, auth, property_id)
+    booking = ops._resolve_booking(db, prop.id, booking_id)
+    photo = ops.get_checkout_photo(db, booking.id, position) if booking else None
+    if not photo:
+        raise HTTPException(status_code=404, detail="Room photo not found")
+    extension = {"image/jpeg": "jpg", "image/png": "png", "image/webp": "webp"}[photo.content_type]
+    return Response(
+        content=photo.content,
+        media_type=photo.content_type,
+        headers={
+            "Content-Disposition": content_disposition_attachment(f"room-photo-{position}.{extension}"),
+            "Cache-Control": "private, no-store",
+            "X-Content-Type-Options": "nosniff",
+        },
+    )
 
 
 @router.post("/properties/{property_id}/bookings/{booking_id}/cancel")
