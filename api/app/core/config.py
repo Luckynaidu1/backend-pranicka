@@ -50,9 +50,9 @@ class Settings(BaseSettings):
     ADMIN_API_KEY: str = Field(min_length=32)
     INVITATION_TOKEN_PEPPER: str = Field(min_length=32)
 
-    ADMIN_PORTAL_USERNAME: str = "Pranica"
+    ADMIN_PORTAL_USERNAME: str = "Pranikka"
     ADMIN_PORTAL_PASSWORD: str = "Lucky@7799"
-    ADMIN_PORTAL_DISPLAY_NAME: str = "Pranica"
+    ADMIN_PORTAL_DISPLAY_NAME: str = "Pranikka"
     ADMIN_SESSION_TTL_HOURS: int = 12
 
     CORS_ORIGINS: str = (

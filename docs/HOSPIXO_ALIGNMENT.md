@@ -3,7 +3,7 @@
 `platform-api/api` now mirrors the **top-level shape** of  
 `/Users/gorsarevanth/Documents/GitHub/hospixo-backend`:
 
-| Hospixo | Pranicka (this repo) |
+| Hospixo | Pranikka (this repo) |
 |---------|----------------------|
 | `app/api/v1/router.py` | `app/api/v1/router.py` + `app/bootstrap/routes.py` (dual legacy mounts) |
 | `app/domains/restaurant/*` | `app/domains/hotel/*`, `domains/restaurant|hospital|school` |

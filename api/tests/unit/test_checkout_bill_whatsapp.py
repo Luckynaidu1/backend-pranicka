@@ -105,7 +105,13 @@ class CheckoutBillWhatsAppTests(TestCase):
                 booking_bill_image.render_booking_bill_image(data)
                 labels = [str(call.args[3]) for call in draw.call_args_list]
                 self.assertEqual(labels[0], self.property.name)
-                self.assertFalse(any("Pranicka" in label for label in labels))
+                self.assertFalse(
+                    any(
+                        misspelling in label
+                        for label in labels
+                        for misspelling in ("Pranicka", "Pranica")
+                    )
+                )
                 self.assertEqual(any("food" in label.lower() for label in labels), has_food)
                 self.assertEqual("Breakfast" in labels, has_food)
 
