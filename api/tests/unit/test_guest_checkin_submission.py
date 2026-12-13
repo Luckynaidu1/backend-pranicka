@@ -34,17 +34,26 @@ def _body():
 
 def test_submit_guest_checkin_saves_guest_and_links_invite(monkeypatch):
     invite = _checkin_invite()
+    invite.intake_json = None
     guest = {"id": "guest-1"}
     db = SimpleNamespace(commit=lambda: None)
     monkeypatch.setattr(guest_invites, "get_invite", lambda _db, _token: invite)
-    monkeypatch.setattr(guest_invites.ops, "resolve_property_for_org", lambda *_args: object())
+    monkeypatch.setattr(
+        guest_invites.ops,
+        "resolve_property_for_org",
+        lambda *_args: SimpleNamespace(external_id="hotel-1"),
+    )
     monkeypatch.setattr(guest_invites.ops, "upsert_hotel_guest", lambda *_args: guest)
 
     result = guest_invites.submit_guest_check_in(db, "checkin-token", _body())
 
-    assert result == {"status": "guest_submitted", "guestId": "guest-1", "alreadySubmitted": False}
+    assert result["status"] == "guest_submitted"
+    assert result["guestId"] == "guest-1"
+    assert result["alreadySubmitted"] is False
+    assert result.get("intake")
     assert invite.guest_external_id == "guest-1"
     assert invite.status == "guest_submitted"
+    assert invite.intake_json
 
 
 def test_submit_guest_checkin_is_idempotent(monkeypatch):

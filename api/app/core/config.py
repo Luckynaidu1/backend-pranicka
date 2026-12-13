@@ -70,6 +70,16 @@ class Settings(BaseSettings):
     RAZORPAY_KEY_ID: str = ""
     RAZORPAY_KEY_SECRET: str = ""
     RAZORPAY_WEBHOOK_SECRET: str = ""
+    """AES-GCM key material for per-tenant gateway credentials (min 16 chars)."""
+    PAYMENT_CREDENTIALS_ENCRYPTION_KEY: str = Field(
+        min_length=16, default="dev-payment-cred-key-32bytes!!"
+    )
+    """When true, never use env RAZORPAY_* for property checkout; require an active property gateway."""
+    PAYMENT_REQUIRE_PROPERTY_GATEWAY: bool = False
+    """When false, checkout fails if no property gateway unless RAZORPAY_* env fallback exists."""
+    PAYMENT_ALLOW_GLOBAL_RAZORPAY_FALLBACK: bool = True
+    """Block live Paytm charges until checksum + sandbox validation is explicitly enabled."""
+    PAYTM_PRODUCTION_ENABLED: bool = False
     PAYLOAD_ENCRYPTION_ENABLED: bool = True
     PAYLOAD_ENCRYPTION_REQUIRED: bool = False
     """Base64 or raw passphrase — bootstrap key for login / food QR session (min 32 bytes effective)."""
@@ -134,6 +144,18 @@ class Settings(BaseSettings):
     @property
     def payload_encryption_active(self) -> bool:
         return bool(self.PAYLOAD_ENCRYPTION_ENABLED)
+
+    @property
+    def payment_require_property_gateway(self) -> bool:
+        if self.is_production and self.PAYMENT_REQUIRE_PROPERTY_GATEWAY:
+            return True
+        return self.PAYMENT_REQUIRE_PROPERTY_GATEWAY
+
+    @property
+    def payment_global_razorpay_fallback_allowed(self) -> bool:
+        if self.payment_require_property_gateway:
+            return False
+        return self.PAYMENT_ALLOW_GLOBAL_RAZORPAY_FALLBACK
 
     @property
     def emailjs_invitations_enabled(self) -> bool:

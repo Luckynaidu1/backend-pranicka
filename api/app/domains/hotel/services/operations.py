@@ -15,6 +15,11 @@ from app.domains.hotel.services.owner_notify_store import (
     owner_notify_for_property,
     upsert_owner_notify,
 )
+from app.domains.hotel.services.check_in_intake import (
+    companion_proofs_for_client,
+    companion_proofs_from_json,
+    merge_companion_lists,
+)
 from app.domains.hotel.services.id_proof import persist_guest_id_proof_to_s3, validate_guest_id_proof_document
 from app.infrastructure.storage.s3 import (
     decode_data_url,
@@ -278,6 +283,7 @@ def get_hotel_operations_snapshot(db: Session, property: HotelProperty) -> dict:
                 "reservationId": reservation_by_uuid.get(b.reservation_id).external_id
                 if b.reservation_id and reservation_by_uuid.get(b.reservation_id)
                 else None,
+                "companionIdProofs": companion_proofs_for_client(b.companion_id_proofs),
             }
             for b in bookings
         ],
@@ -435,36 +441,45 @@ def delete_hotel_room(db: Session, property: HotelProperty, room_external_id: st
     return True
 
 
+def _apply_guest_payload_to_row(existing: HotelGuest, payload: Mapping[str, Any]) -> None:
+    existing.full_name = payload["fullName"]
+    existing.email = payload.get("email") or existing.email
+    existing.phone = payload.get("phone") or existing.phone
+    existing.id_proof_type = payload.get("idProofType") or existing.id_proof_type
+    existing.id_proof_number = payload.get("idProofNumber") or existing.id_proof_number
+    existing.address = payload.get("address") or existing.address
+    if "idProofDocumentName" in payload:
+        existing.id_proof_document_name = payload.get("idProofDocumentName")
+    if "idProofDocumentDataUrl" in payload:
+        existing.id_proof_document_data_url = payload.get("idProofDocumentDataUrl")
+    if "idProofDocumentMimeType" in payload:
+        existing.id_proof_document_mime_type = payload.get("idProofDocumentMimeType")
+
+
 def upsert_hotel_guest(db: Session, property: HotelProperty, body: Mapping[str, Any]) -> dict:
     today = date.today()
     payload = dict(body)
-    validate_guest_id_proof_document(payload)
+    validate_guest_id_proof_document(payload, required=False)
     guest_ref = str(payload.get("id") or "").strip() or None
     persist_guest_id_proof_to_s3(payload, property_external_id=property.external_id, guest_external_id=guest_ref)
     if payload.get("id"):
-        _, _, _, _, _, _, _, _, guest_by_ext, guest_by_uuid, _ = _load_maps(db, property.id)
-        existing = guest_by_ext.get(payload["id"])
-        if not existing and _is_uuid(str(payload["id"])):
-            existing = guest_by_uuid.get(uuid.UUID(str(payload["id"])))
+        guest_key = str(payload["id"])
+        existing = db.scalars(
+            select(HotelGuest).where(
+                HotelGuest.property_id == property.id,
+                HotelGuest.external_id == guest_key,
+            )
+        ).first()
+        if not existing and _is_uuid(guest_key):
+            existing = db.get(HotelGuest, uuid.UUID(guest_key))
         if existing:
-            existing.full_name = payload["fullName"]
-            existing.email = payload.get("email") or existing.email
-            existing.phone = payload.get("phone") or existing.phone
-            existing.id_proof_type = payload.get("idProofType") or existing.id_proof_type
-            existing.id_proof_number = payload.get("idProofNumber") or existing.id_proof_number
-            existing.address = payload.get("address") or existing.address
-            if "idProofDocumentName" in payload:
-                existing.id_proof_document_name = payload.get("idProofDocumentName")
-            if "idProofDocumentDataUrl" in payload:
-                existing.id_proof_document_data_url = payload.get("idProofDocumentDataUrl")
-            if "idProofDocumentMimeType" in payload:
-                existing.id_proof_document_mime_type = payload.get("idProofDocumentMimeType")
+            _apply_guest_payload_to_row(existing, payload)
             db.commit()
             db.refresh(existing)
             return _map_guest(existing, property.external_id)
     row = HotelGuest(
         property_id=property.id,
-        external_id=payload.get("id") or new_external_id("g"),
+        external_id=str(payload.get("id") or "").strip() or new_external_id("g"),
         full_name=payload["fullName"],
         email=payload.get("email") or "",
         phone=payload.get("phone") or "",
@@ -624,6 +639,15 @@ def create_hotel_booking(db: Session, property: HotelProperty, body: Mapping[str
     if room.status not in BOOKABLE_ROOM and room.status != "reserved":
         raise HotelConflictError(f"Room is not available (status: {room.status})")
 
+    companion_json: Optional[str] = None
+    raw_companions = body.get("companionIdProofs")
+    if isinstance(raw_companions, list) and raw_companions:
+        companion_json = merge_companion_lists(
+            raw_companions,
+            property_external_id=property.external_id,
+            guest_external_id=guest.external_id,
+        )
+
     booking = HotelBooking(
         property_id=property.id,
         external_id=new_external_id("b"),
@@ -637,11 +661,190 @@ def create_hotel_booking(db: Session, property: HotelProperty, body: Mapping[str
         total_amount=str(total),
         special_requests=body.get("specialRequests"),
         purpose_of_visit=body.get("purposeOfVisit"),
+        companion_id_proofs=companion_json,
         created_at=today,
     )
     db.add(booking)
+    if room.status in BOOKABLE_ROOM:
+        room.status = "reserved"
+        room.updated_at = datetime.now(timezone.utc)
     db.commit()
     db.refresh(booking)
+    return _booking_row_dto(booking, property, guest, room)
+
+
+def patch_hotel_booking(
+    db: Session, property: HotelProperty, booking_external_id: str, body: Mapping[str, Any]
+) -> dict:
+    booking = _resolve_booking(db, property.id, booking_external_id)
+    if not booking:
+        raise HotelNotFoundError("Booking not found")
+    guest = db.get(HotelGuest, booking.guest_id)
+    room = db.get(HotelRoom, booking.room_id)
+    if not guest or not room:
+        raise HotelNotFoundError("Booking not found")
+
+    if body.get("guestsCount") is not None:
+        booking.guests_count = int(body["guestsCount"])
+    if body.get("checkOut"):
+        check_out_date = date.fromisoformat(str(body["checkOut"])[:10])
+        if check_out_date <= booking.check_in:
+            raise HotelValidationError("checkOut must be after checkIn")
+        booking.check_out = check_out_date
+    if "specialRequests" in body:
+        booking.special_requests = body.get("specialRequests")
+    if "purposeOfVisit" in body:
+        booking.purpose_of_visit = body.get("purposeOfVisit")
+    raw_companions = body.get("companionIdProofs")
+    if isinstance(raw_companions, list):
+        booking.companion_id_proofs = merge_companion_lists(
+            raw_companions,
+            property_external_id=property.external_id,
+            guest_external_id=guest.external_id,
+        )
+
+    db.commit()
+    db.refresh(booking)
+    return _booking_row_dto(booking, property, guest, room)
+
+
+def complete_reception_check_in(
+    db: Session,
+    property: HotelProperty,
+    body: Mapping[str, Any],
+    *,
+    multipart_id_uploads: Optional[list[Mapping[str, Any]]] = None,
+) -> dict:
+    """Upsert guest, create or update booking, and check in — one transactional flow for reception."""
+    from app.domains.hotel.services.id_proof import store_id_proof_binary_upload
+
+    body = dict(body)
+    guest_payload = dict(body.get("guest") or {})
+    validate_guest_id_proof_document(guest_payload, required=False)
+    guest_ref = str(guest_payload.get("id") or "").strip() or None
+
+    if multipart_id_uploads:
+        from concurrent.futures import ThreadPoolExecutor, as_completed
+
+        companion_raw: list[dict[str, Any]] = [
+            dict(row) for row in (body.get("companionIdProofs") or []) if isinstance(row, dict)
+        ]
+        guest_external_id = guest_ref or new_external_id("g")
+        if not guest_ref:
+            guest_payload["id"] = guest_external_id
+
+        prop_ext = property.external_id
+
+        def _upload_slot(upload: Mapping[str, Any]) -> tuple[str, Optional[int], dict[str, str]]:
+            role = str(upload.get("role") or "")
+            payload_bytes = upload.get("payload")
+            if not isinstance(payload_bytes, (bytes, bytearray)) or len(payload_bytes) == 0:
+                raise ValueError("empty_upload")
+            file_name = str(upload.get("fileName") or "id-document")
+            content_type = str(upload.get("contentType") or "application/octet-stream")
+            guest_ext = guest_external_id
+            member_index: Optional[int] = None
+            if role == "member":
+                member_index = int(upload.get("memberIndex") or 0)
+                guest_ext = f"{guest_external_id}-m{member_index + 2}"
+            stored = store_id_proof_binary_upload(
+                property_external_id=prop_ext,
+                guest_external_id=guest_ext,
+                file_name=file_name,
+                content_type=content_type,
+                payload=bytes(payload_bytes),
+                presign_view_url=False,
+            )
+            return role, member_index, stored
+
+        workers = min(4, max(1, len(multipart_id_uploads)))
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futures = [pool.submit(_upload_slot, upload) for upload in multipart_id_uploads]
+            for future in as_completed(futures):
+                try:
+                    role, member_index, stored = future.result()
+                except ValueError:
+                    continue
+                if role == "primary":
+                    guest_payload["idProofDocumentName"] = stored["idProofDocumentName"]
+                    guest_payload["idProofDocumentMimeType"] = stored["idProofDocumentMimeType"]
+                    guest_payload["idProofDocumentDataUrl"] = stored["idProofDocumentDataUrl"]
+                    guest_payload.pop("idProofDocumentBase64", None)
+                elif role == "member" and member_index is not None:
+                    while len(companion_raw) <= member_index:
+                        companion_raw.append({"fullName": "", "idProofType": ""})
+                    companion_raw[member_index] = {
+                        **companion_raw[member_index],
+                        "idProofDocumentName": stored["idProofDocumentName"],
+                        "idProofDocumentMimeType": stored["idProofDocumentMimeType"],
+                        "idProofDocumentDataUrl": stored["idProofDocumentDataUrl"],
+                    }
+
+        guest_payload["id"] = guest_external_id
+        guest = upsert_hotel_guest(db, property, guest_payload)
+        body["guest"] = guest_payload
+        if companion_raw:
+            body["companionIdProofs"] = companion_raw
+    else:
+        persist_guest_id_proof_to_s3(
+            guest_payload, property_external_id=property.external_id, guest_external_id=guest_ref
+        )
+        guest = upsert_hotel_guest(db, property, guest_payload)
+
+    existing_booking_id = str(body.get("existingBookingId") or "").strip() or None
+    companion_raw = body.get("companionIdProofs")
+
+    if existing_booking_id:
+        booking_row = _resolve_booking(db, property.id, existing_booking_id)
+        if not booking_row:
+            raise HotelNotFoundError("Booking not found")
+        patch: dict[str, Any] = {
+            "guestsCount": int(body.get("guestsCount") or booking_row.guests_count),
+            "specialRequests": body.get("specialRequests"),
+            "purposeOfVisit": body.get("purposeOfVisit"),
+        }
+        if body.get("checkOut"):
+            patch["checkOut"] = body["checkOut"]
+        if companion_raw:
+            patch["companionIdProofs"] = companion_raw
+        booking_dto = patch_hotel_booking(db, property, existing_booking_id, patch)
+    else:
+        create_body: dict[str, Any] = {
+            "guestId": guest["id"],
+            "roomId": str(body["roomId"]),
+            "checkIn": str(body["checkIn"]),
+            "checkOut": str(body["checkOut"]),
+            "guestsCount": int(body.get("guestsCount") or 1),
+            "advancePaid": body.get("advancePaid", 0),
+            "specialRequests": body.get("specialRequests"),
+            "purposeOfVisit": body.get("purposeOfVisit"),
+        }
+        if companion_raw:
+            create_body["companionIdProofs"] = companion_raw
+        booking_dto = create_hotel_booking(db, property, create_body)
+
+    booking_id = str(booking_dto["id"])
+    if booking_dto.get("status") == "checked_in":
+        return {"guest": guest, "booking": booking_dto}
+
+    checked = check_in_hotel_booking(db, property, booking_id)
+    if not checked:
+        raise HotelNotFoundError("Booking not found for check-in")
+    booking_row = _resolve_booking(db, property.id, booking_id)
+    room_row = db.get(HotelRoom, booking_row.room_id) if booking_row else None
+    guest_row = db.get(HotelGuest, booking_row.guest_id) if booking_row else None
+    if not booking_row or not room_row or not guest_row:
+        raise HotelNotFoundError("Booking not found after check-in")
+    return {
+        "guest": guest,
+        "booking": _booking_row_dto(booking_row, property, guest_row, room_row),
+    }
+
+
+def _booking_row_dto(
+    booking: HotelBooking, property: HotelProperty, guest: HotelGuest, room: HotelRoom
+) -> dict:
+    companions = companion_proofs_for_client(booking.companion_id_proofs)
     return {
         "id": booking.external_id,
         "hotelId": property.external_id,
@@ -656,6 +859,7 @@ def create_hotel_booking(db: Session, property: HotelProperty, body: Mapping[str
         "createdAt": _iso_date(booking.created_at),
         "specialRequests": booking.special_requests,
         "purposeOfVisit": booking.purpose_of_visit,
+        "companionIdProofs": companions,
     }
 
 

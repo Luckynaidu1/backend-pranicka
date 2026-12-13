@@ -138,6 +138,7 @@ class HotelReservation(Base):
     tax_amount: Mapped[str] = mapped_column(Numeric(12, 2), default="0")
     total_amount: Mapped[str] = mapped_column(Numeric(12, 2), nullable=False)
     advance_paid: Mapped[str] = mapped_column(Numeric(12, 2), default="0")
+    pending_online_advance_paise: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
     payment_reference: Mapped[Optional[str]] = mapped_column(String(64))
     payment_notes: Mapped[Optional[str]] = mapped_column(Text)
     created_at: Mapped[datetime] = mapped_column(
@@ -175,6 +176,7 @@ class HotelBooking(Base):
     total_amount: Mapped[str] = mapped_column(Numeric(12, 2), nullable=False)
     special_requests: Mapped[Optional[str]] = mapped_column(Text)
     purpose_of_visit: Mapped[Optional[str]] = mapped_column(String(160))
+    companion_id_proofs: Mapped[Optional[str]] = mapped_column(Text)
     created_at: Mapped[date] = mapped_column(Date, nullable=False)
 
 
@@ -339,6 +341,7 @@ class HotelGuestInvite(Base):
     status: Mapped[str] = mapped_column(String(32), default="awaiting_guest")
     booking_external_id: Mapped[Optional[str]] = mapped_column(String(64))
     guest_external_id: Mapped[Optional[str]] = mapped_column(String(64))
+    intake_json: Mapped[Optional[str]] = mapped_column(Text)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
 

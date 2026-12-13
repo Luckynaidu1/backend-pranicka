@@ -58,6 +58,35 @@ def _map_bookings_screen_room(room: dict) -> dict:
     }
 
 
+def _map_companion_id_proof(row: dict) -> dict:
+    view_url = _guest_id_proof_view_url(row)
+    out: dict[str, Any] = {
+        "fullName": row.get("fullName") or "",
+        "idProofType": row.get("idProofType") or "",
+        "relation": row.get("relation") or "",
+    }
+    name = row.get("idProofDocumentName")
+    mime = row.get("idProofDocumentMimeType")
+    if name:
+        out["idProofDocumentName"] = name
+    if mime:
+        out["idProofDocumentMimeType"] = mime
+    if view_url:
+        out["idProofDocumentViewUrl"] = view_url
+    return out
+
+
+def _map_bookings_screen_booking(booking: dict) -> dict:
+    raw = booking.get("companionIdProofs") or []
+    companions = [_map_companion_id_proof(c) for c in raw if isinstance(c, dict)]
+    mapped = dict(booking)
+    if companions:
+        mapped["companionIdProofs"] = companions
+    else:
+        mapped.pop("companionIdProofs", None)
+    return mapped
+
+
 def build_reception_bookings_screen_body(meta: dict, snapshot: dict) -> dict:
     bookings = snapshot["bookings"]
     guest_ids = {b["guestId"] for b in bookings}
@@ -76,6 +105,6 @@ def build_reception_bookings_screen_body(meta: dict, snapshot: dict) -> dict:
         "property": snapshot["property"],
         "rooms": rooms,
         "guests": guests,
-        "bookings": bookings,
+        "bookings": [_map_bookings_screen_booking(b) for b in bookings],
         "payments": payments,
     }

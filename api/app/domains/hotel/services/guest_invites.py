@@ -1,12 +1,16 @@
 """Guest invite flow — Postgres-backed."""
 from __future__ import annotations
 
+import json
 import uuid
 from typing import Any, Optional
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app.core.config import Settings
+from app.db.models.hotel import HotelProperty
+from app.db.models.payments import PaymentTransaction
 from app.domains.hotel.services import operations as ops
 from app.domains.hotel.services.guest_invite_db import (
     complete_invite,
@@ -16,13 +20,18 @@ from app.domains.hotel.services.guest_invite_db import (
     invite_to_api,
     public_invite_payload,
 )
-from app.domains.hotel.services.id_proof import validate_guest_id_proof_document
-from app.domains.hotel.services.food_razorpay import (
-    create_food_razorpay_order,
-    verify_food_razorpay_payment,
+from app.domains.hotel.services.check_in_intake import (
+    build_intake_snapshot,
+    companion_rows_from_body,
+    intake_from_json,
+    persist_companion_member_documents,
 )
-from app.core.config import Settings
-from app.db.models.hotel import HotelProperty
+from app.domains.hotel.services.errors import HotelValidationError
+from app.domains.hotel.services.id_proof import (
+    store_id_proof_binary_upload,
+    validate_guest_id_proof_document,
+)
+from app.domains.payments.services.guest_invite_payments import find_verified_invite_payment
 
 
 def refresh_invites_from_disk() -> None:
@@ -65,6 +74,32 @@ def get_public_guest_invite(db: Session, token: str) -> Optional[dict]:
     return public_invite_payload(db, invite)
 
 
+def upload_guest_invite_id_proof(
+    db: Session,
+    token: str,
+    *,
+    file_name: str,
+    content_type: str,
+    payload: bytes,
+) -> dict[str, str]:
+    invite = get_invite(db, token)
+    if not invite or invite.invite_kind not in ("room_book", "check_in"):
+        raise ValueError("Invite not found")
+    if invite.status == "cancelled":
+        raise ValueError("Invite cancelled")
+    prop = ops.resolve_property_for_org(db, invite.organization_id, invite.property_external_id)
+    if not prop:
+        raise ValueError("Property not found")
+    guest_ref = (invite.guest_external_id or "").strip() or None
+    return store_id_proof_binary_upload(
+        property_external_id=prop.external_id,
+        guest_external_id=guest_ref,
+        file_name=file_name,
+        content_type=content_type,
+        payload=payload,
+    )
+
+
 def submit_guest_check_in(db: Session, token: str, body: dict[str, Any]) -> dict[str, Any]:
     invite = get_invite(db, token)
     if not invite or invite.invite_kind != "check_in":
@@ -88,40 +123,88 @@ def submit_guest_check_in(db: Session, token: str, body: dict[str, Any]) -> dict
         "idProofDocumentBase64": body.get("idProofDocumentBase64"),
         "idProofDocumentMimeType": body.get("idProofDocumentMimeType"),
     }
-    validate_guest_id_proof_document(guest_payload, required=True)
+    validate_guest_id_proof_document(guest_payload, required=False)
     guest = ops.upsert_hotel_guest(db, prop, guest_payload)
+    companions = persist_companion_member_documents(
+        companion_rows_from_body(body),
+        property_external_id=prop.external_id,
+        guest_external_id=str(guest["id"]),
+    )
+    intake_snapshot = build_intake_snapshot(body, companions=companions)
     invite.guest_external_id = guest["id"]
+    invite.intake_json = json.dumps(intake_snapshot, ensure_ascii=False)
     invite.status = "guest_submitted"
     db.commit()
-    return {"status": invite.status, "guestId": guest["id"], "alreadySubmitted": False}
+    return {
+        "status": invite.status,
+        "guestId": guest["id"],
+        "alreadySubmitted": False,
+        "intake": intake_from_json(invite.intake_json),
+    }
 
 
 def guest_invite_razorpay_create_order(
     db: Session, token: str, body: dict[str, Any], settings: Settings
 ) -> dict[str, Any]:
-    invite = get_invite(db, token)
-    if not invite or invite.invite_kind != "room_book":
-        raise ValueError("Invite not found")
-    amount_paise = round(float(body["amountInr"]) * 100)
-    return create_food_razorpay_order(
+    from app.domains.payments.services import guest_invite_payments as gip
+
+    guests_count = int(body.get("guestsCount") or 1)
+    return gip.initiate_invite_checkout(
+        db,
         settings,
-        amount=amount_paise,
-        receipt=body.get("receipt") or f"guest_{token[:24]}",
+        token,
+        guests_count=guests_count,
+        gateway_name="razorpay",
+        idempotency_key=body.get("idempotency_key"),
     )
 
 
 def guest_invite_razorpay_verify_payment(
     db: Session, token: str, body: dict[str, Any], settings: Settings
 ) -> dict[str, Any]:
-    invite = get_invite(db, token)
-    if not invite or invite.invite_kind != "room_book":
-        raise ValueError("Invite not found")
-    return verify_food_razorpay_payment(
-        settings,
-        razorpay_order_id=str(body.get("razorpay_order_id") or ""),
-        razorpay_payment_id=str(body.get("razorpay_payment_id") or ""),
-        razorpay_signature=str(body.get("razorpay_signature") or ""),
+    from app.domains.payments.services import guest_invite_payments as gip
+
+    txn_id = body.get("transaction_id")
+    if txn_id:
+        result = gip.verify_invite_checkout(
+            db,
+            settings,
+            token,
+            transaction_id=uuid.UUID(str(txn_id)),
+            gateway_order_id=str(body.get("razorpay_order_id") or ""),
+            gateway_payment_id=str(body.get("razorpay_payment_id") or ""),
+            gateway_signature=str(body.get("razorpay_signature") or ""),
+        )
+        return {"verified": result.get("verified", False)}
+    txn = db.scalar(
+        select(PaymentTransaction).where(
+            PaymentTransaction.gateway_order_id == str(body.get("razorpay_order_id") or "").strip(),
+            PaymentTransaction.order_id == token.strip(),
+            PaymentTransaction.order_type == "guest_invite_booking",
+        )
     )
+    if txn:
+        result = gip.verify_invite_checkout(
+            db,
+            settings,
+            token,
+            transaction_id=txn.id,
+            gateway_order_id=str(body.get("razorpay_order_id") or ""),
+            gateway_payment_id=str(body.get("razorpay_payment_id") or ""),
+            gateway_signature=str(body.get("razorpay_signature") or ""),
+        )
+        return {"verified": result.get("verified", False)}
+    return {"verified": False}
+
+
+def _advance_from_verified_payment(db: Session, token: str, body: dict[str, Any]) -> float:
+    method = (body.get("paymentMethod") or "").strip().lower()
+    if method in ("cash",):
+        return float(body.get("advancePaid") or 0)
+    txn = find_verified_invite_payment(db, token)
+    if not txn:
+        raise ValueError("Online payment has not been verified yet")
+    return txn.amount / 100.0
 
 
 def complete_guest_book_via_invite(db: Session, token: str, body: dict[str, Any]) -> dict:
@@ -134,6 +217,14 @@ def complete_guest_book_via_invite(db: Session, token: str, body: dict[str, Any]
     prop = ops.resolve_property_for_org(db, invite.organization_id, invite.property_external_id)
     if not prop:
         raise ValueError("Property not found")
+
+    method = (body.get("paymentMethod") or "").strip().lower()
+    if method == "razorpay":
+        method = "online"
+    if method in ("online", "upi", "card"):
+        advance = _advance_from_verified_payment(db, token, body)
+    else:
+        advance = float(body.get("advancePaid") or 0)
 
     phone = str(body["phone"])
     email = (body.get("email") or "").strip() or f"{''.join(c for c in phone if c.isdigit())}@guest.local"
@@ -149,18 +240,20 @@ def complete_guest_book_via_invite(db: Session, token: str, body: dict[str, Any]
         "idProofDocumentBase64": body.get("idProofDocumentBase64"),
         "idProofDocumentMimeType": body.get("idProofDocumentMimeType"),
     }
-    validate_guest_id_proof_document(guest_payload, required=True)
+    validate_guest_id_proof_document(guest_payload, required=False)
     guest = ops.upsert_hotel_guest(db, prop, guest_payload)
+    check_in = str(body.get("checkIn") or invite.check_in.isoformat())
+    check_out = str(body.get("checkOut") or invite.check_out.isoformat())
     booking = ops.create_hotel_booking(
         db,
         prop,
         {
             "guestId": guest["id"],
             "roomId": invite.room_external_id,
-            "checkIn": invite.check_in.isoformat(),
-            "checkOut": invite.check_out.isoformat(),
+            "checkIn": check_in,
+            "checkOut": check_out,
             "guestsCount": body.get("guestsCount", 1),
-            "advancePaid": body.get("advancePaid", 0),
+            "advancePaid": advance,
             "purposeOfVisit": body.get("purposeOfVisit"),
             "specialRequests": body.get("specialRequests"),
         },

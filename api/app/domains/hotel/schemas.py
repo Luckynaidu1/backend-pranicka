@@ -36,12 +36,22 @@ class GuestInviteBody(BaseModel):
     token: Optional[str] = None
 
 
+class CompanionIdProofBody(BaseModel):
+    fullName: str = Field(min_length=1, max_length=160)
+    idProofType: Optional[str] = ""
+    relation: Optional[str] = ""
+    idProofDocumentName: Optional[str] = None
+    idProofDocumentDataUrl: Optional[str] = None
+    idProofDocumentBase64: Optional[str] = None
+    idProofDocumentMimeType: Optional[str] = None
+
+
 class GuestCheckInSubmissionBody(BaseModel):
     fullName: str = Field(min_length=1, max_length=160)
     phone: str = Field(min_length=1, max_length=32)
     email: Optional[str] = ""
-    idProofType: str = Field(min_length=1, max_length=40)
-    idProofNumber: str = Field(min_length=1, max_length=64)
+    idProofType: Optional[str] = ""
+    idProofNumber: Optional[str] = ""
     address: Optional[str] = ""
     idProofDocumentName: Optional[str] = None
     idProofDocumentDataUrl: Optional[str] = None
@@ -49,6 +59,28 @@ class GuestCheckInSubmissionBody(BaseModel):
     idProofDocumentMimeType: Optional[str] = None
     purposeOfVisit: Optional[str] = None
     guestsCount: int = Field(default=1, ge=1)
+    members: Optional[list[CompanionIdProofBody]] = None
+
+
+class BookingPatchBody(BaseModel):
+    guestsCount: Optional[int] = Field(default=None, ge=1)
+    checkOut: Optional[str] = None
+    specialRequests: Optional[str] = None
+    purposeOfVisit: Optional[str] = None
+    companionIdProofs: Optional[list[CompanionIdProofBody]] = None
+
+
+class ReceptionCheckInCompleteBody(BaseModel):
+    roomId: str
+    checkIn: str
+    checkOut: str
+    guestsCount: int = Field(default=1, ge=1)
+    advancePaid: float = 0
+    purposeOfVisit: Optional[str] = None
+    specialRequests: Optional[str] = None
+    existingBookingId: Optional[str] = None
+    guest: GuestUpsertBody
+    companionIdProofs: Optional[list[CompanionIdProofBody]] = None
 
 
 class FoodQrTokenBody(BaseModel):
@@ -101,17 +133,37 @@ class FoodRazorpayVerifyBody(BaseModel):
     razorpay_order_id: str
     razorpay_payment_id: str
     razorpay_signature: str
+    transaction_id: Optional[str] = None
+
+
+class FoodGuestPaymentInitiateBody(BaseModel):
+    items: list[FoodGuestOrderLine] = Field(min_length=1)
+    gateway_name: Optional[Literal["paytm", "phonepe", "razorpay"]] = None
+    payment_method: Optional[str] = None
+    idempotency_key: Optional[str] = Field(default=None, max_length=64)
+    redirect_url: Optional[str] = Field(default=None, max_length=512)
+
+
+class FoodGuestPaymentVerifyBody(BaseModel):
+    transaction_id: str
+    gateway_order_id: str
+    gateway_payment_id: str
+    gateway_signature: str = ""
 
 
 class HotelRazorpayCreateOrderBody(BaseModel):
-    amountInr: float = Field(gt=0)
+    bookingId: Optional[str] = Field(default=None, min_length=1)
+    amountInr: Optional[float] = Field(default=None, gt=0, description="Required when bookingId is omitted (legacy advance checkout)")
     receipt: Optional[str] = None
+    gateway_name: Optional[Literal["paytm", "phonepe", "razorpay"]] = None
+    idempotency_key: Optional[str] = Field(default=None, max_length=64)
 
 
 class HotelRazorpayVerifyBody(BaseModel):
     razorpay_order_id: str
     razorpay_payment_id: str
     razorpay_signature: str
+    transaction_id: Optional[str] = None
 
 
 class FoodMenuReplaceBody(BaseModel):
@@ -169,10 +221,25 @@ class GuestBookCompleteBody(BaseModel):
     razorpay_signature: Optional[str] = None
 
 
-class GuestInviteRazorpayCreateOrderBody(BaseModel):
-    amountInr: float = Field(gt=0)
+class GuestInvitePaymentInitiateBody(BaseModel):
     guestsCount: int = Field(default=1, ge=1)
     checkIn: Optional[str] = None
+    checkOut: Optional[str] = None
+    gateway_name: Optional[Literal["paytm", "phonepe", "razorpay"]] = None
+    idempotency_key: Optional[str] = Field(default=None, max_length=64)
+
+
+class GuestInvitePaymentVerifyBody(BaseModel):
+    gateway_order_id: str
+    gateway_payment_id: str
+    gateway_signature: str = ""
+
+
+class GuestInviteRazorpayCreateOrderBody(BaseModel):
+    amountInr: Optional[float] = Field(default=None, gt=0, description="Deprecated — server computes amount")
+    guestsCount: int = Field(default=1, ge=1)
+    checkIn: Optional[str] = None
+    idempotency_key: Optional[str] = Field(default=None, max_length=64)
     checkOut: Optional[str] = None
     receipt: Optional[str] = None
 
@@ -297,6 +364,7 @@ class BookingBody(BaseModel):
     totalAmount: Optional[float] = None
     specialRequests: Optional[str] = None
     purposeOfVisit: Optional[str] = None
+    companionIdProofs: Optional[list[CompanionIdProofBody]] = None
 
 
 class BookingExtendBody(BaseModel):
@@ -352,6 +420,7 @@ class MultiReservationBody(BaseModel):
     discountAmount: float = 0
     taxAmount: float = 0
     advancePaid: float = 0
+    onlinePaymentIntent: Optional[Literal["pay_now", "advance", "partial", "at_hotel"]] = None
     paymentMethod: Optional[str] = None
     paymentReference: Optional[str] = None
     paymentNotes: Optional[str] = None

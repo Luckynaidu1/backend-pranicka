@@ -221,6 +221,7 @@ def store_id_proof_binary_upload(
     file_name: str,
     content_type: str,
     payload: bytes,
+    presign_view_url: bool = True,
 ) -> dict[str, str]:
     if len(payload) > MAX_ID_DOCUMENT_BYTES:
         raise HotelValidationError("ID document must be 5 MB or smaller")
@@ -259,12 +260,42 @@ def store_id_proof_binary_upload(
             }
         raise HotelValidationError(f"Could not store ID document in S3 — {detail}") from exc
 
-    from app.infrastructure.storage.s3 import presigned_get_url
+    view_url = s3_uri
+    if presign_view_url:
+        from app.infrastructure.storage.s3 import presigned_get_url
+
+        view_url = presigned_get_url(s3_uri)
 
     return {
         "idProofDocumentName": file_name,
         "idProofDocumentMimeType": mime,
         "idProofDocumentDataUrl": s3_uri,
-        "idProofDocumentViewUrl": presigned_get_url(s3_uri),
+        "idProofDocumentViewUrl": view_url,
         "storage": "s3",
     }
+
+
+def store_id_proof_batch_binary_upload(
+    *,
+    property_external_id: str,
+    items: list[dict[str, Any]],
+) -> list[dict[str, str]]:
+    """Upload multiple ID documents in one request. Each item: guestId?, fileName, contentType, payload (bytes)."""
+    results: list[dict[str, str]] = []
+    for item in items:
+        payload = item.get("payload")
+        if not isinstance(payload, (bytes, bytearray)) or len(payload) == 0:
+            raise HotelValidationError("Each ID document file must be non-empty")
+        guest_ext = str(item.get("guestId") or "").strip() or None
+        file_name = str(item.get("fileName") or "id-document")
+        content_type = str(item.get("contentType") or "application/octet-stream")
+        results.append(
+            store_id_proof_binary_upload(
+                property_external_id=property_external_id,
+                guest_external_id=guest_ext,
+                file_name=file_name,
+                content_type=content_type,
+                payload=bytes(payload),
+            )
+        )
+    return results
