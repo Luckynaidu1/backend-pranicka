@@ -389,6 +389,7 @@ class HotelPmsExpenditureLedger(Base):
     quantity: Mapped[str] = mapped_column(Numeric(12, 2), default="1")
     unit_rate: Mapped[str] = mapped_column(Numeric(12, 2), default="0")
     total_amount: Mapped[str] = mapped_column(Numeric(12, 2), default="0")
+    note: Mapped[Optional[str]] = mapped_column(String(500))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
 

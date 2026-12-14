@@ -70,7 +70,9 @@ from app.domains.hotel.services import reservations as res_svc
 from app.domains.hotel.services.pms_store_ops import (
     create_inventory_item,
     get_inventory_item,
+    create_manual_expenditure,
     create_water_tanker,
+    delete_manual_expenditure,
     expenditure_summary,
     list_inventory_alerts,
     list_inventory_items,
@@ -1099,6 +1101,7 @@ def pms_inventory_items_list(
     date_from: Optional[str] = Query(None, description="Alias for activity_from (ops period bar)"),
     date_to: Optional[str] = Query(None, description="Alias for activity_to (ops period bar)"),
     include_activity: bool = Query(False),
+    activity_limit: int = Query(150, ge=1, le=500),
     db: Session = Depends(get_db),
     auth: AuthContext = Depends(require_hotel_auth),
 ) -> dict:
@@ -1127,6 +1130,7 @@ def pms_inventory_items_list(
             activity_from=act_start,
             activity_to=act_end,
             include_activity=include_activity,
+            activity_limit=activity_limit,
         )
     except HotelValidationError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
@@ -1265,6 +1269,40 @@ def pms_expenditure_summary(
             raise HTTPException(status_code=400, detail="Invalid to date") from exc
     try:
         return expenditure_summary(db, prop, date_from=start, date_to=end, items=item)
+    except HotelValidationError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except Exception as exc:
+        _handle(exc)
+    raise AssertionError("unreachable")
+
+
+@router.post("/properties/{property_id}/pms/expenditure/entries")
+def pms_create_expenditure_entry(
+    property_id: str,
+    body: dict,
+    db: Session = Depends(get_db),
+    auth: AuthContext = Depends(require_hotel_auth),
+) -> dict:
+    prop = _property_or_404(db, auth, property_id)
+    try:
+        return create_manual_expenditure(db, prop, body)
+    except HotelValidationError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except Exception as exc:
+        _handle(exc)
+    raise AssertionError("unreachable")
+
+
+@router.delete("/properties/{property_id}/pms/expenditure/entries/{entry_id}")
+def pms_delete_expenditure_entry(
+    property_id: str,
+    entry_id: str,
+    db: Session = Depends(get_db),
+    auth: AuthContext = Depends(require_hotel_auth),
+) -> dict:
+    prop = _property_or_404(db, auth, property_id)
+    try:
+        return delete_manual_expenditure(db, prop, entry_id)
     except HotelValidationError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     except Exception as exc:

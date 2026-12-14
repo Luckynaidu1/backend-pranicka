@@ -100,6 +100,55 @@ def _water_spend_between(db: Session, property_id: uuid.UUID, start: datetime, e
     return _money(total)
 
 
+def _is_utility_ledger_row(row: HotelPmsExpenditureLedger) -> bool:
+    return row.source_type in ("MANUAL_UTILITY", "MANUAL_EXPENSE") or row.department == "Utilities"
+
+
+def _inventory_items_for_ledger(
+    db: Session, rows: list[HotelPmsExpenditureLedger]
+) -> dict[uuid.UUID, HotelPmsInventoryItem]:
+    inv_ids = [
+        r.source_ref_id
+        for r in rows
+        if r.source_ref_id and str(r.source_type or "").startswith("INVENTORY")
+    ]
+    if not inv_ids:
+        return {}
+    items = db.scalars(select(HotelPmsInventoryItem).where(HotelPmsInventoryItem.id.in_(inv_ids))).all()
+    return {i.id: i for i in items}
+
+
+def _expenditure_spend_buckets(
+    rows: list[HotelPmsExpenditureLedger],
+    inventory_by_id: dict[uuid.UUID, HotelPmsInventoryItem],
+) -> dict[str, float]:
+    """Split ledger rows into KPI buckets (disjoint; sums to total spend for those rows)."""
+    water = linen = store = utilities = 0.0
+    for r in rows:
+        amt = _money(r.total_amount)
+        if r.department == "Water Supply" or r.source_type == "WATER_TANKER":
+            water += amt
+            continue
+        if _is_utility_ledger_row(r):
+            utilities += amt
+            continue
+        if r.source_type == "LINEN_LAUNDRY":
+            linen += amt
+            continue
+        if str(r.source_type or "").startswith("INVENTORY"):
+            item = inventory_by_id.get(r.source_ref_id) if r.source_ref_id else None
+            if item and item.section == "LINEN":
+                linen += amt
+            else:
+                store += amt
+            continue
+        if r.department == "Linen & Laundry":
+            linen += amt
+        else:
+            store += amt
+    return {"water": water, "linen": linen, "store": store, "utilities": utilities}
+
+
 def _persist_photo(property_external_id: str, slot: str, raw: str) -> str:
     value = (raw or "").strip()
     if not value:
@@ -452,18 +501,36 @@ def _map_inventory_item(row: HotelPmsInventoryItem) -> dict:
     return base
 
 
+INVENTORY_ACTION_LABELS: dict[str, str] = {
+    "INITIAL_ADD": "New item / opening stock",
+    "ISSUE_TO_USE": "Issue to in-use",
+    "RETURN_TO_STORE": "Return to store",
+    "SEND_TO_WASHING": "Send to laundry",
+    "RECEIVE_FROM_WASHING": "Receive from laundry",
+    "MARK_DAMAGED": "Mark damaged",
+    "RESTOCK_PURCHASE": "Purchase / restock",
+    "STOCK_ADJUST": "Stock adjustment",
+    "REFILL_COMPLETED": "Refill from completed",
+    "COMPLETE_FROM_USE": "Mark empty (in-use)",
+    "COMPLETE_FROM_STORE": "Mark empty (store)",
+    "ITEM_REMOVED": "Item removed",
+}
+
+
 def _activity_text(row: HotelPmsInventoryLedger, item_name: str) -> str:
     q = row.quantity
     note = (row.note or "").strip()
     action = row.action_type
+    expense = _money(row.total_expense)
+    cost_suffix = f" — ₹{expense:,.0f}" if expense > 0 else ""
     if action == "ISSUE_TO_USE":
         msg = f"Issued {q} × {item_name} from Clean Store to in-use ({note or 'movement'})."
     elif action == "RETURN_TO_STORE":
         msg = f"Returned {q} × {item_name} to store ({note or 'movement'})."
     elif action == "SEND_TO_WASHING":
-        msg = f"Sent {q} × {item_name} to Laundry ({note or 'movement'})."
+        msg = f"Sent {q} × {item_name} to Laundry ({note or 'movement'}){cost_suffix}."
     elif action == "RECEIVE_FROM_WASHING":
-        msg = f"Received {q} × {item_name} clean from Laundry into store ({note or 'movement'})."
+        msg = f"Received {q} × {item_name} clean from Laundry into store ({note or 'movement'}){cost_suffix}."
     elif action == "MARK_DAMAGED":
         msg = f"Marked {q} × {item_name} as damaged ({note or 'movement'})."
     elif action == "COMPLETE_FROM_USE":
@@ -478,9 +545,58 @@ def _activity_text(row: HotelPmsInventoryLedger, item_name: str) -> str:
         msg = f"Added {q} × {item_name} to inventory (₹{_money(row.total_expense):,.0f})."
     elif action == "STOCK_ADJUST":
         msg = f"Adjusted stock for {item_name} ({note or 'manual edit'})."
+    elif action == "ITEM_REMOVED":
+        msg = f"Removed {item_name} from the catalog ({note or 'deleted'})."
     else:
         msg = f"{action} {q} × {item_name}"
     return msg
+
+
+def _map_inventory_activity_row(leg: HotelPmsInventoryLedger, item_name: str) -> dict[str, Any]:
+    expense = _money(leg.total_expense)
+    return {
+        "id": str(leg.id),
+        "time": _format_activity_time(leg.created_at),
+        "text": _activity_text(leg, item_name),
+        "actionType": leg.action_type,
+        "actionLabel": INVENTORY_ACTION_LABELS.get(leg.action_type, leg.action_type.replace("_", " ").title()),
+        "itemName": item_name,
+        "quantity": int(leg.quantity),
+        "amount": expense if expense > 0 else None,
+    }
+
+
+def _fetch_section_inventory_activity(
+    db: Session,
+    property_id: uuid.UUID,
+    section: str,
+    *,
+    activity_from: Optional[date],
+    activity_to: Optional[date],
+    activity_limit: int,
+) -> list[dict[str, Any]]:
+    q = (
+        select(HotelPmsInventoryLedger, HotelPmsInventoryItem.item_name)
+        .join(HotelPmsInventoryItem, HotelPmsInventoryLedger.item_id == HotelPmsInventoryItem.id)
+        .where(
+            and_(
+                HotelPmsInventoryLedger.property_id == property_id,
+                HotelPmsInventoryItem.section == section,
+            )
+        )
+    )
+    if activity_from is not None and activity_to is not None:
+        if activity_to < activity_from:
+            raise HotelValidationError("to date must be on or after from date")
+        act_start = datetime.combine(activity_from, time.min, tzinfo=IST).astimezone(timezone.utc)
+        act_end = datetime.combine(activity_to, time.max, tzinfo=IST).astimezone(timezone.utc)
+        q = q.where(
+            HotelPmsInventoryLedger.created_at >= act_start,
+            HotelPmsInventoryLedger.created_at <= act_end,
+        )
+    limit = max(1, min(int(activity_limit), 500))
+    rows = db.execute(q.order_by(HotelPmsInventoryLedger.created_at.desc()).limit(limit)).all()
+    return [_map_inventory_activity_row(leg, name) for leg, name in rows]
 
 
 def _format_activity_time(created_at: datetime) -> str:
@@ -579,7 +695,7 @@ def list_inventory_items(
     activity_from: Optional[date] = None,
     activity_to: Optional[date] = None,
     include_activity: bool = False,
-    activity_limit: int = 8,
+    activity_limit: int = 150,
 ) -> dict:
     q = select(HotelPmsInventoryItem).where(HotelPmsInventoryItem.property_id == property.id)
     sec = (section or "").strip().upper()
@@ -612,49 +728,14 @@ def list_inventory_items(
     }
     out: dict[str, Any] = {"items": items, "totals": totals, "categories": categories}
     if include_activity and sec in ("LINEN", "STORE"):
-        ledgers = db.scalars(
-            select(HotelPmsInventoryLedger)
-            .where(
-                and_(
-                    HotelPmsInventoryLedger.property_id == property.id,
-                    HotelPmsInventoryLedger.action_type != "INITIAL_ADD",
-                )
-            )
-            .order_by(HotelPmsInventoryLedger.created_at.desc())
-            .limit(activity_limit * 3)
-        ).all()
-        item_id_map = {r.id: r.item_name for r in rows}
-        all_items = db.scalars(
-            select(HotelPmsInventoryItem).where(HotelPmsInventoryItem.property_id == property.id)
-        ).all()
-        for r in all_items:
-            item_id_map[r.id] = r.item_name
-        act_start: Optional[datetime] = None
-        act_end: Optional[datetime] = None
-        if activity_from is not None and activity_to is not None:
-            if activity_to < activity_from:
-                raise HotelValidationError("to date must be on or after from date")
-            act_start = datetime.combine(activity_from, time.min, tzinfo=IST).astimezone(timezone.utc)
-            act_end = datetime.combine(activity_to, time.max, tzinfo=IST).astimezone(timezone.utc)
-        activity: list[dict] = []
-        for leg in ledgers:
-            if act_start is not None and act_end is not None:
-                created = _as_utc_aware(leg.created_at)
-                if created < act_start or created > act_end:
-                    continue
-            name = item_id_map.get(leg.item_id, "Item")
-            item_row = next((x for x in all_items if x.id == leg.item_id), None)
-            if item_row and item_row.section != sec:
-                continue
-            activity.append(
-                {
-                    "time": _format_activity_time(leg.created_at),
-                    "text": _activity_text(leg, name),
-                }
-            )
-            if len(activity) >= activity_limit:
-                break
-        out["activity"] = activity
+        out["activity"] = _fetch_section_inventory_activity(
+            db,
+            property.id,
+            sec,
+            activity_from=activity_from,
+            activity_to=activity_to,
+            activity_limit=activity_limit,
+        )
     return out
 
 
@@ -697,6 +778,7 @@ def create_inventory_item(db: Session, property: HotelProperty, body: Mapping[st
         reorder_level=reorder,
     )
     expense = total * unit_cost
+    occurred_at = _parse_move_occurred_at(body, now)
     ledger = HotelPmsInventoryLedger(
         property_id=property.id,
         item_id=uuid.uuid4(),
@@ -705,11 +787,12 @@ def create_inventory_item(db: Session, property: HotelProperty, body: Mapping[st
         unit_price=unit_cost,
         total_expense=expense,
         note=str(body.get("note") or "Initial add"),
+        created_at=occurred_at,
     )
     exp = HotelPmsExpenditureLedger(
         property_id=property.id,
         source_type="INVENTORY_INITIAL",
-        occurred_at=now,
+        occurred_at=occurred_at,
         item_label=name,
         item_name=name,
         department=category,
@@ -765,6 +848,8 @@ def update_inventory_item(
             if cost < 0:
                 raise HotelValidationError("unit_cost must be >= 0")
             item.unit_cost = cost
+        if body.get("reorder_level") is not None or body.get("minStore") is not None:
+            item.reorder_level = max(0, _int(body.get("reorder_level", body.get("minStore", item.reorder_level))))
 
         bucket_touched = any(
             k in body
@@ -1014,6 +1099,14 @@ def move_inventory_item(db: Session, property: HotelProperty, item_external_id: 
         if available < qty:
             raise HotelValidationError(f"Only {available} available in {from_b.lower().replace('_', ' ')}")
 
+        movement_expense = 0.0
+        if action in ("SEND_TO_WASHING", "RECEIVE_FROM_WASHING"):
+            movement_expense = _money(
+                body.get("laundry_amount") or body.get("laundry_total") or body.get("total_amount")
+            )
+            if movement_expense > 0:
+                unit_price = movement_expense / qty if qty else movement_expense
+
         _bucket_set(item, from_b, available - qty)
         _bucket_set(item, to_b, _bucket_get(item, to_b) + qty)
         _assert_invariant(item)
@@ -1024,13 +1117,28 @@ def move_inventory_item(db: Session, property: HotelProperty, item_external_id: 
             action_type=action,
             quantity=qty,
             unit_price=unit_price,
-            total_expense=0,
+            total_expense=movement_expense,
             note=note,
             from_bucket=from_b,
             to_bucket=to_b,
             created_at=occurred_at,
         )
         db.add(leg)
+        if movement_expense > 0 and action in ("SEND_TO_WASHING", "RECEIVE_FROM_WASHING"):
+            db.add(
+                HotelPmsExpenditureLedger(
+                    property_id=property.id,
+                    source_type="LINEN_LAUNDRY",
+                    source_ref_id=item.id,
+                    occurred_at=occurred_at,
+                    item_label=f"{item.item_name} (Laundry)",
+                    item_name=item.item_name,
+                    department="Linen & Laundry",
+                    quantity=qty,
+                    unit_rate=unit_price,
+                    total_amount=movement_expense,
+                )
+            )
         db.commit()
         db.refresh(item)
     except HotelValidationError:
@@ -1041,6 +1149,110 @@ def move_inventory_item(db: Session, property: HotelProperty, item_external_id: 
         raise
 
     return {"item": _map_inventory_item(item), "activity": _activity_text(leg, item.item_name)}
+
+
+MANUAL_EXPENSE_CATALOG: dict[str, tuple[str, str, str]] = {
+    "POWER_BILL": ("Power bill", "Utilities", "MANUAL_UTILITY"),
+    "WATER_UTILITY": ("Water utility bill", "Utilities", "MANUAL_UTILITY"),
+    "GAS_LPG": ("LPG / gas", "Utilities", "MANUAL_UTILITY"),
+    "INTERNET": ("Internet / telecom", "Utilities", "MANUAL_UTILITY"),
+    "OTHER": ("Operating expense", "General", "MANUAL_EXPENSE"),
+}
+
+
+def create_manual_expenditure(db: Session, property: HotelProperty, body: Mapping[str, Any]) -> dict:
+    """Record manual operating spend (name, amount, date) on the expenditure ledger."""
+    item_name = str(body.get("name") or body.get("title") or body.get("item_name") or "").strip()[:160]
+    if not item_name:
+        raise HotelValidationError("name is required")
+
+    raw_type = str(body.get("expense_type") or body.get("category") or "OTHER").strip().upper()
+    if raw_type not in MANUAL_EXPENSE_CATALOG:
+        raw_type = "OTHER"
+    _, department, source_type = MANUAL_EXPENSE_CATALOG[raw_type]
+
+    amount = _money(body.get("amount") or body.get("price") or body.get("total_amount") or body.get("total"))
+    if amount <= 0:
+        raise HotelValidationError("amount must be greater than zero")
+
+    occurred_at = _parse_move_occurred_at(body, datetime.now(timezone.utc))
+    now = datetime.now(timezone.utc)
+
+    row = HotelPmsExpenditureLedger(
+        property_id=property.id,
+        source_type=source_type,
+        source_ref_id=None,
+        occurred_at=occurred_at,
+        item_label=item_name[:240],
+        item_name=item_name,
+        department=department,
+        quantity=1,
+        unit_rate=amount,
+        total_amount=amount,
+        note=None,
+        created_at=now,
+    )
+    try:
+        db.add(row)
+        db.commit()
+        db.refresh(row)
+    except Exception:
+        db.rollback()
+        raise
+
+    return {
+        "id": str(row.id),
+        "time": _format_activity_time(row.occurred_at),
+        "item": _ledger_item_name(row),
+        "dept": row.department,
+        "qty": float(row.quantity),
+        "rate": _money(row.unit_rate),
+        "total": _money(row.total_amount),
+        "note": row.note,
+        "expenseType": raw_type,
+    }
+
+
+def _compose_manual_note(
+    note: str,
+    *,
+    vendor: str = "",
+    billing_period: str = "",
+    account_no: str = "",
+) -> Optional[str]:
+    parts: list[str] = []
+    if vendor:
+        parts.append(f"Vendor: {vendor}")
+    if billing_period and billing_period not in note:
+        parts.append(f"Period: {billing_period}")
+    if account_no and account_no not in note:
+        parts.append(f"Account: {account_no}")
+    if note:
+        parts.append(note)
+    joined = " · ".join(parts).strip()
+    return joined[:500] if joined else None
+
+
+def delete_manual_expenditure(db: Session, property: HotelProperty, entry_id: str) -> dict:
+    try:
+        uid = uuid.UUID(str(entry_id).strip())
+    except ValueError as exc:
+        raise HotelValidationError("Invalid expenditure id") from exc
+    row = db.scalars(
+        select(HotelPmsExpenditureLedger).where(
+            and_(
+                HotelPmsExpenditureLedger.property_id == property.id,
+                HotelPmsExpenditureLedger.id == uid,
+            )
+        )
+    ).first()
+    if not row:
+        raise HotelValidationError("Expenditure entry not found")
+    if row.source_type not in ("MANUAL_UTILITY", "MANUAL_EXPENSE"):
+        raise HotelValidationError("Only manually recorded expenses can be deleted from this screen")
+    db.delete(row)
+    db.commit()
+    return {"deleted": True, "id": entry_id}
 
 
 def list_inventory_alerts(db: Session, property: HotelProperty) -> dict:
@@ -1066,16 +1278,6 @@ def expenditure_summary(
     start = datetime.combine(date_from, time.min, tzinfo=IST).astimezone(timezone.utc)
     end = datetime.combine(date_to, time.max, tzinfo=IST).astimezone(timezone.utc)
 
-    linen_rows = db.scalars(
-        select(HotelPmsInventoryItem).where(
-            and_(HotelPmsInventoryItem.property_id == property.id, HotelPmsInventoryItem.section == "LINEN")
-        )
-    ).all()
-    store_rows = db.scalars(
-        select(HotelPmsInventoryItem).where(
-            and_(HotelPmsInventoryItem.property_id == property.id, HotelPmsInventoryItem.section == "STORE")
-        )
-    ).all()
     purchases = db.scalars(
         select(HotelPmsExpenditureLedger)
         .where(
@@ -1101,6 +1303,13 @@ def expenditure_summary(
         purchases = [r for r in purchases if _ledger_item_name(r) in allowed]
 
     period_purchases = sum(_money(r.total_amount) for r in purchases)
+    inv_map = _inventory_items_for_ledger(db, purchases)
+    buckets = _expenditure_spend_buckets(purchases, inv_map)
+    water_spend = buckets["water"]
+    linen_val = buckets["linen"]
+    store_val = buckets["store"]
+    utilities_spend = buckets["utilities"]
+    grand = period_purchases
     txs = [
         {
             "id": str(r.id),
@@ -1110,24 +1319,11 @@ def expenditure_summary(
             "qty": float(r.quantity),
             "rate": _money(r.unit_rate),
             "total": _money(r.total_amount),
+            "note": (getattr(r, "note", None) or "") or None,
+            "isManual": r.source_type in ("MANUAL_UTILITY", "MANUAL_EXPENSE"),
         }
         for r in purchases[:200]
     ]
-
-    if item_filter_on:
-        water_spend = sum(_money(r.total_amount) for r in purchases if r.department == "Water Supply")
-        linen_val = sum(_money(r.total_amount) for r in purchases if r.department == "Linen & Laundry")
-        store_val = sum(
-            _money(r.total_amount)
-            for r in purchases
-            if r.department not in ("Water Supply", "Linen & Laundry")
-        )
-        grand = period_purchases
-    else:
-        linen_val = sum(r.total_master * _money(r.unit_cost) for r in linen_rows)
-        store_val = sum(r.total_master * _money(r.unit_cost) for r in store_rows)
-        water_spend = _water_spend_between(db, property.id, start, end)
-        grand = float(water_spend or 0) + linen_val + store_val
 
     return {
         "from": date_from.isoformat(),
@@ -1135,6 +1331,7 @@ def expenditure_summary(
         "waterTankersSpend": float(water_spend or 0),
         "linenMasterValuation": linen_val,
         "storeAssetsValuation": store_val,
+        "utilitiesSpend": utilities_spend,
         "periodPurchasesTotal": period_purchases,
         "combinedTotal": grand,
         "transactions": txs,

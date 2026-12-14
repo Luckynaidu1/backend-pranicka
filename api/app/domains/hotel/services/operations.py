@@ -1254,7 +1254,8 @@ def complete_hotel_room_cleaning(
     room = room_by_ext.get(room_external_id)
     if not room:
         return False
-    room.status = "available"
+    if room.status != "maintenance":
+        room.status = "available"
     room.urgent_cleaning = False
     room.assigned_staff_id = None
     room.updated_at = datetime.now(timezone.utc)
@@ -1294,6 +1295,15 @@ def report_hotel_room_maintenance(
     room.status = "maintenance"
     room.notes = note
     room.updated_at = datetime.now(timezone.utc)
+    tasks = db.scalars(
+        select(HotelHousekeepingTask).where(
+            and_(HotelHousekeepingTask.property_id == property.id, HotelHousekeepingTask.room_id == room.id)
+        )
+    ).all()
+    active_hk = next((t for t in tasks if t.status != "completed"), None)
+    if active_hk:
+        active_hk.maintenance_note = note
+        active_hk.updated_at = datetime.now(timezone.utc)
     db.add(
         HotelNotification(
             property_id=property.id,
