@@ -181,10 +181,10 @@ class PropertyBody(BaseModel):
 
 
 class PmsTankerPhotosBody(BaseModel):
-    tanker_photo_url: str = Field(min_length=1)
-    vehicle_photo_url: str = Field(min_length=1)
-    before_level_photo_url: str = Field(min_length=1)
-    after_level_photo_url: str = Field(min_length=1)
+    tanker_photo_url: Optional[str] = None
+    vehicle_photo_url: Optional[str] = None
+    before_level_photo_url: Optional[str] = None
+    after_level_photo_url: Optional[str] = None
 
 
 class PmsWaterTankerCreateBody(BaseModel):
@@ -197,7 +197,7 @@ class PmsWaterTankerCreateBody(BaseModel):
     after_pct: float = Field(ge=0, le=100)
     cost_amount: float = Field(ge=0)
     verified_by: Optional[str] = None
-    photos: PmsTankerPhotosBody
+    photos: Optional[PmsTankerPhotosBody] = None
 
 
 class PmsInventoryItemCreateBody(BaseModel):
