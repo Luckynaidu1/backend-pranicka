@@ -80,6 +80,8 @@ def _ledger_item_name(row: HotelPmsExpenditureLedger) -> str:
 
 
 def _photo_url_safe(stored: Optional[str]) -> Optional[str]:
+    if not stored:
+        return None
     try:
         return resolve_document_url_for_client(stored)
     except Exception:
@@ -149,10 +151,10 @@ def _expenditure_spend_buckets(
     return {"water": water, "linen": linen, "store": store, "utilities": utilities}
 
 
-def _persist_photo(property_external_id: str, slot: str, raw: str) -> str:
+def _persist_photo(property_external_id: str, slot: str, raw: str) -> Optional[str]:
     value = (raw or "").strip()
     if not value:
-        raise HotelValidationError(f"Missing photo: {slot}")
+        return None  # photos are optional
     if value.startswith("http://") or value.startswith("https://") or value.startswith("s3://"):
         return value
     if value.startswith("data:"):
@@ -315,7 +317,9 @@ def list_water_tankers(
 
 def create_water_tanker(db: Session, property: HotelProperty, body: Mapping[str, Any]) -> dict:
     photos_in = body.get("photos") if isinstance(body.get("photos"), dict) else body
-    photo_urls: dict[str, str] = {}
+    if photos_in is None:
+        photos_in = {}
+    photo_urls: dict[str, Optional[str]] = {}
     for key in PHOTO_KEYS:
         short = PHOTO_BODY_KEYS[key]
         raw = None
