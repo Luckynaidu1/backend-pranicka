@@ -3,8 +3,10 @@ from __future__ import annotations
 
 import logging
 import uuid
-from datetime import date
+from datetime import date, datetime
+from decimal import Decimal
 from typing import Literal
+from zoneinfo import ZoneInfo
 
 from sqlalchemy import and_, select
 from sqlalchemy.orm import Session
@@ -20,6 +22,8 @@ from app.domains.hotel.services.whatsapp import normalize_whatsapp_recipient, se
 logger = logging.getLogger(__name__)
 
 StayEvent = Literal["check_in", "check_out", "stay_extended"]
+
+IST = ZoneInfo("Asia/Kolkata")
 
 
 def _dedupe_phones(raw: list[str], limit: int) -> list[str]:
@@ -89,35 +93,67 @@ def resolve_owner_notify_phones(
     return _dedupe_phones(collected, limit)
 
 
-def _format_stay_message(
+def _format_amount_display(raw: str | Decimal) -> str:
+    value = Decimal(str(raw))
+    integral = value.to_integral_value()
+    if value == integral:
+        return str(int(integral))
+    return format(value.normalize(), "f")
+
+
+def _format_owner_whatsapp_block(
     *,
-    event: StayEvent,
-    property_name: str,
+    event_at: datetime,
     room_number: str,
+    amount: str | Decimal,
     guest_name: str,
-    check_in: date,
-    check_out: date,
-    previous_check_out: date | None = None,
+    phone: str,
+    guests_count: int,
 ) -> str:
-    if event == "stay_extended":
-        prev = previous_check_out or check_out
-        return (
-            f"📅 Stay extended · {property_name}\n"
-            f"Room {room_number} · {guest_name}\n"
-            f"Checkout {_iso(prev)} → {_iso(check_out)}\n"
-            f"Check-in {_iso(check_in)}"
-        )
-    verb = "Check-in" if event == "check_in" else "Check-out"
-    emoji = "✅" if event == "check_in" else "👋"
+    """Owner alert layout (field labels match hotel reception template)."""
+    ist = event_at.astimezone(IST)
+    date_s = ist.strftime("%d/%m/%Y")
+    time_s = ist.strftime("%I:%M%p").lower()
+    phone_display = normalize_whatsapp_recipient(phone) or phone.strip()
+    persons_s = f"-{max(guests_count, 0):02d}"
     return (
-        f"{emoji} {verb} · {property_name}\n"
-        f"Room {room_number} · {guest_name}\n"
-        f"Stay {_iso(check_in)} → {_iso(check_out)}"
+        f"Date:{date_s}\n"
+        f"Time:{time_s}\n"
+        f"Room:{room_number}\n"
+        f"Amount:{_format_amount_display(amount)}\n"
+        f"Name:{guest_name}\n"
+        f"Number:{phone_display}\n"
+        f"Number o persons:{persons_s}"
     )
 
 
-def _iso(d: date) -> str:
-    return d.isoformat()
+def _format_stay_message(
+    *,
+    event: StayEvent,
+    room_number: str,
+    guest_name: str,
+    phone: str,
+    guests_count: int,
+    amount: str | Decimal,
+    check_out: date,
+    previous_check_out: date | None = None,
+    event_at: datetime | None = None,
+) -> str:
+    when = event_at or datetime.now(IST)
+    block = _format_owner_whatsapp_block(
+        event_at=when,
+        room_number=room_number,
+        amount=amount,
+        guest_name=guest_name,
+        phone=phone,
+        guests_count=guests_count,
+    )
+    if event == "stay_extended":
+        prev = previous_check_out or check_out
+        prev_s = prev.strftime("%d/%m/%Y")
+        new_s = check_out.strftime("%d/%m/%Y")
+        return f"Stay extended (checkout {prev_s} → {new_s})\n{block}"
+    return block
 
 
 def notify_booking_stay_event(
@@ -148,10 +184,11 @@ def notify_booking_stay_event(
 
     message = _format_stay_message(
         event=event,
-        property_name=property_row.name,
         room_number=room.number,
         guest_name=guest.full_name,
-        check_in=booking.check_in,
+        phone=guest.phone or "",
+        guests_count=booking.guests_count,
+        amount=booking.total_amount,
         check_out=booking.check_out,
         previous_check_out=previous_check_out,
     )
