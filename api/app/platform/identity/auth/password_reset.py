@@ -189,7 +189,7 @@ async def request_password_reset(
     logger.info("Password reset email to %s via %s", normalized, channel)
 
     out = dict(generic)
-    if settings.ENVIRONMENT == "development":
+    if settings.expose_password_reset_link_in_response():
         out["resetUrl"] = reset_url
         out["devResetUrl"] = reset_url
     elif channel.startswith("outbox"):

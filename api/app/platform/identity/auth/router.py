@@ -119,7 +119,7 @@ async def forgot_password(
         app_origin=body.appOrigin,
     )
     reset_url = data.get("resetUrl") or data.get("devResetUrl")
-    if reset_url and settings.ENVIRONMENT == "development":
+    if reset_url and settings.expose_password_reset_link_in_response():
         response.headers["X-Password-Reset-Url"] = str(reset_url)
     return ForgotPasswordResponse(**data)
 
