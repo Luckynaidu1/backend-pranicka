@@ -101,6 +101,11 @@ class Settings(BaseSettings):
     SMTP_PASSWORD: str = ""
     SMTP_FROM: str = "Lucky Admin <no-reply@lucky.local>"
     MAIL_OUTBOX_DIR: str = "var/mail_outbox"
+    """
+    When true (default), POST /v1/auth/forgot-password includes resetUrl in JSON when the email exists
+    (for support: copy from browser Network tab). Set false on shared/public APIs.
+    """
+    PASSWORD_RESET_EXPOSE_LINK_IN_RESPONSE: bool = True
 
     EMAILJS_ENABLED: bool = False
     EMAILJS_SERVICE_ID: str = ""
@@ -140,6 +145,9 @@ class Settings(BaseSettings):
     @property
     def is_production(self) -> bool:
         return self.ENVIRONMENT == "production"
+
+    def expose_password_reset_link_in_response(self) -> bool:
+        return self.ENVIRONMENT == "development" or self.PASSWORD_RESET_EXPOSE_LINK_IN_RESPONSE
 
     @property
     def payload_encryption_active(self) -> bool:
