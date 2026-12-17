@@ -107,6 +107,10 @@ class FoodGuestOrderBody(BaseModel):
     paymentMethod: Optional[Literal["upi", "card", "room"]] = None
 
 
+class FoodGuestRoomQueryBody(BaseModel):
+    message: str = Field(min_length=3, max_length=2000)
+
+
 class FoodPosOrderBody(BaseModel):
     items: list[FoodGuestOrderLine] = Field(min_length=1)
     note: Optional[str] = ""

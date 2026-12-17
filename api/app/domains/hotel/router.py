@@ -62,6 +62,7 @@ from app.domains.hotel.services.food_qr_sessions import (
     mark_food_session_payment_verified,
     place_food_guest_order,
     place_food_pos_order,
+    submit_food_guest_room_query,
     update_food_order_status,
 )
 from app.domains.hotel.services.id_proof import store_id_proof_batch_binary_upload, store_id_proof_binary_upload
@@ -115,6 +116,7 @@ from app.domains.hotel.schemas import (
     GuestUpsertBody,
     GuestInviteBody,
     FoodGuestOrderBody,
+    FoodGuestRoomQueryBody,
     FoodMenuCategoryBody,
     FoodMenuMenuCategoryBody,
     FoodMenuEntryBody,
@@ -734,6 +736,18 @@ def food_guest_order_place(
             settings=settings,
             guest_meta=guest_meta,
         )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.post("/food-guest/room-queries")
+def food_guest_room_query(
+    body: FoodGuestRoomQueryBody,
+    food: FoodGuestContext = Depends(require_food_guest_auth),
+    db: Session = Depends(get_db),
+) -> dict:
+    try:
+        return submit_food_guest_room_query(db, food, body.message)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 

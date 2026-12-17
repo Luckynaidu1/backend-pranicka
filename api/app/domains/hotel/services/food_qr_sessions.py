@@ -13,7 +13,7 @@ from sqlalchemy.orm import Session
 
 from app.core.config import Settings
 from app.core.crypto.payload_encryption import maybe_attach_payload_key
-from app.db.models.hotel import HotelFoodOrder
+from app.db.models.hotel import HotelFoodOrder, HotelNotification
 from app.domains.hotel.services import operations as ops
 from app.domains.hotel.services import food_db
 from app.domains.hotel.services.booking_bills import active_food_booking
@@ -434,3 +434,33 @@ def place_food_guest_order(
         "roomNumber": ctx.room_number,
         "createdAt": api.get("createdAt"),
     }
+
+
+def submit_food_guest_room_query(db: Session, ctx: FoodGuestContext, message: str) -> dict[str, Any]:
+    text = (message or "").strip()
+    if len(text) < 3:
+        raise ValueError("Please describe your issue (at least 3 characters)")
+    if len(text) > 2000:
+        raise ValueError("Message is too long")
+    try:
+        org_id = uuid.UUID(ctx.organization_id)
+    except (ValueError, TypeError) as exc:
+        raise ValueError("Invalid session") from exc
+    prop = ops.resolve_property_for_org(db, org_id, ctx.property_external_id)
+    if not prop:
+        raise ValueError("Property not found")
+    room_label = f"Room {ctx.room_number}" if ctx.room_number else (ctx.room_id or "Room")
+    title = f"Guest query — {room_label}"
+    external_id = ops.new_external_id("n")
+    row = HotelNotification(
+        property_id=prop.id,
+        external_id=external_id,
+        title=title,
+        body=text,
+        read=False,
+    )
+    db.add(row)
+    db.commit()
+    db.refresh(row)
+    created = row.created_at.isoformat() if row.created_at else datetime.now(timezone.utc).isoformat()
+    return {"notificationId": external_id, "title": title, "createdAt": created}
