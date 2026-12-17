@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Response, status
 from sqlalchemy.orm import Session
 
 from app.core.config import Settings, get_settings
@@ -24,6 +24,7 @@ from app.platform.administration.portal_auth_schemas import (
 from app.infrastructure.security.admin_auth import require_bearer_session
 from app.platform.administration.portal_session import create_portal_session, credentials_valid, revoke_session
 from app.infrastructure.security.passwords import verify_password_with_upgrade
+from app.platform.identity.auth.router import set_refresh_cookie
 from app.platform.identity.sync import (
     PlatformSyncError,
     product_slug_for_tenant,
@@ -104,6 +105,7 @@ def tenant_login(
 @router.post("/tenant-product-login", response_model=PlatformProductLoginResponse)
 def tenant_product_login(
     body: TenantProductLoginRequest,
+    response: Response,
     db: Session = Depends(get_db),
     settings: Settings = Depends(get_settings),
 ) -> PlatformProductLoginResponse:
@@ -151,6 +153,8 @@ def tenant_product_login(
     except PlatformSyncError as exc:
         raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc)) from exc
 
+    if product == "hotel" and (refresh_token := platform_auth.get("refreshToken")):
+        set_refresh_cookie(response, settings, refresh_token)
     platform_user = platform_auth.get("user") or {}
     return PlatformProductLoginResponse(
         accessToken=str(platform_auth["accessToken"]),

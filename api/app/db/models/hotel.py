@@ -5,7 +5,7 @@ import uuid
 from datetime import date, datetime
 from typing import Any, Optional
 
-from sqlalchemy import Boolean, Date, DateTime, ForeignKey, Integer, Numeric, String, Text, func
+from sqlalchemy import Boolean, Date, DateTime, ForeignKey, Integer, LargeBinary, Numeric, String, Text, func
 from sqlalchemy.dialects.postgresql import ENUM, JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -138,6 +138,7 @@ class HotelReservation(Base):
     tax_amount: Mapped[str] = mapped_column(Numeric(12, 2), default="0")
     total_amount: Mapped[str] = mapped_column(Numeric(12, 2), nullable=False)
     advance_paid: Mapped[str] = mapped_column(Numeric(12, 2), default="0")
+    pending_online_advance_paise: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
     payment_reference: Mapped[Optional[str]] = mapped_column(String(64))
     payment_notes: Mapped[Optional[str]] = mapped_column(Text)
     created_at: Mapped[datetime] = mapped_column(
@@ -175,7 +176,19 @@ class HotelBooking(Base):
     total_amount: Mapped[str] = mapped_column(Numeric(12, 2), nullable=False)
     special_requests: Mapped[Optional[str]] = mapped_column(Text)
     purpose_of_visit: Mapped[Optional[str]] = mapped_column(String(160))
+    companion_id_proofs: Mapped[Optional[str]] = mapped_column(Text)
     created_at: Mapped[date] = mapped_column(Date, nullable=False)
+
+
+class HotelCheckoutPhoto(Base):
+    __tablename__ = "hotel_checkout_photos"
+
+    booking_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("hotel_bookings.id", ondelete="CASCADE"), primary_key=True
+    )
+    position: Mapped[int] = mapped_column(Integer, primary_key=True)
+    content_type: Mapped[str] = mapped_column(String(32), nullable=False)
+    content: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
 
 
 class HotelPayment(Base):
@@ -327,6 +340,8 @@ class HotelGuestInvite(Base):
     invite_kind: Mapped[str] = mapped_column(String(32), default="check_in")
     status: Mapped[str] = mapped_column(String(32), default="awaiting_guest")
     booking_external_id: Mapped[Optional[str]] = mapped_column(String(64))
+    guest_external_id: Mapped[Optional[str]] = mapped_column(String(64))
+    intake_json: Mapped[Optional[str]] = mapped_column(Text)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
 
@@ -350,10 +365,10 @@ class HotelPmsWaterTankerLog(Base):
     net_liters_added: Mapped[Optional[int]] = mapped_column(Integer)
     is_short_delivery: Mapped[bool] = mapped_column(Boolean, default=False)
     cost_amount: Mapped[str] = mapped_column(Numeric(12, 2), default="0")
-    tanker_photo_url: Mapped[str] = mapped_column(Text, nullable=False)
-    vehicle_photo_url: Mapped[str] = mapped_column(Text, nullable=False)
-    before_level_photo_url: Mapped[str] = mapped_column(Text, nullable=False)
-    after_level_photo_url: Mapped[str] = mapped_column(Text, nullable=False)
+    tanker_photo_url: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    vehicle_photo_url: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    before_level_photo_url: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    after_level_photo_url: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     verified_by: Mapped[Optional[str]] = mapped_column(String(80))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
@@ -374,6 +389,7 @@ class HotelPmsExpenditureLedger(Base):
     quantity: Mapped[str] = mapped_column(Numeric(12, 2), default="1")
     unit_rate: Mapped[str] = mapped_column(Numeric(12, 2), default="0")
     total_amount: Mapped[str] = mapped_column(Numeric(12, 2), default="0")
+    note: Mapped[Optional[str]] = mapped_column(String(500))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
 

@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from functools import lru_cache
-from typing import List, Literal
+from typing import List, Literal, Optional
 
 from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -50,9 +50,9 @@ class Settings(BaseSettings):
     ADMIN_API_KEY: str = Field(min_length=32)
     INVITATION_TOKEN_PEPPER: str = Field(min_length=32)
 
-    ADMIN_PORTAL_USERNAME: str = "Pranica"
+    ADMIN_PORTAL_USERNAME: str = "Pranikka"
     ADMIN_PORTAL_PASSWORD: str = "Lucky@7799"
-    ADMIN_PORTAL_DISPLAY_NAME: str = "Pranica"
+    ADMIN_PORTAL_DISPLAY_NAME: str = "Pranikka"
     ADMIN_SESSION_TTL_HOURS: int = 12
 
     CORS_ORIGINS: str = (
@@ -70,6 +70,16 @@ class Settings(BaseSettings):
     RAZORPAY_KEY_ID: str = ""
     RAZORPAY_KEY_SECRET: str = ""
     RAZORPAY_WEBHOOK_SECRET: str = ""
+    """AES-GCM key material for per-tenant gateway credentials (min 16 chars)."""
+    PAYMENT_CREDENTIALS_ENCRYPTION_KEY: str = Field(
+        min_length=16, default="dev-payment-cred-key-32bytes!!"
+    )
+    """When true, never use env RAZORPAY_* for property checkout; require an active property gateway."""
+    PAYMENT_REQUIRE_PROPERTY_GATEWAY: bool = False
+    """When false, checkout fails if no property gateway unless RAZORPAY_* env fallback exists."""
+    PAYMENT_ALLOW_GLOBAL_RAZORPAY_FALLBACK: bool = True
+    """Block live Paytm charges until checksum + sandbox validation is explicitly enabled."""
+    PAYTM_PRODUCTION_ENABLED: bool = False
     PAYLOAD_ENCRYPTION_ENABLED: bool = True
     PAYLOAD_ENCRYPTION_REQUIRED: bool = False
     """Base64 or raw passphrase — bootstrap key for login / food QR session (min 32 bytes effective)."""
@@ -119,7 +129,7 @@ class Settings(BaseSettings):
     AWS_PROFILE: str = ""
 
     # Set DOCS_ENABLED=true to expose /docs even when ENVIRONMENT=production (e.g. a dev deploy).
-    DOCS_ENABLED: bool | None = None
+    DOCS_ENABLED: Optional[bool] = None
 
     @property
     def docs_enabled(self) -> bool:
@@ -134,6 +144,18 @@ class Settings(BaseSettings):
     @property
     def payload_encryption_active(self) -> bool:
         return bool(self.PAYLOAD_ENCRYPTION_ENABLED)
+
+    @property
+    def payment_require_property_gateway(self) -> bool:
+        if self.is_production and self.PAYMENT_REQUIRE_PROPERTY_GATEWAY:
+            return True
+        return self.PAYMENT_REQUIRE_PROPERTY_GATEWAY
+
+    @property
+    def payment_global_razorpay_fallback_allowed(self) -> bool:
+        if self.payment_require_property_gateway:
+            return False
+        return self.PAYMENT_ALLOW_GLOBAL_RAZORPAY_FALLBACK
 
     @property
     def emailjs_invitations_enabled(self) -> bool:

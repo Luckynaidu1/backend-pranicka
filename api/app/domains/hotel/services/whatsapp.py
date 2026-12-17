@@ -10,6 +10,7 @@ from app.infrastructure.whatsapp.baileys_client import (
     fetch_baileys_status,
     logout_baileys,
     relink_baileys,
+    send_baileys_image,
     send_baileys_message,
 )
 
@@ -124,3 +125,50 @@ def send_whatsapp_text(
         if msgs and isinstance(msgs[0], dict):
             msg_id = msgs[0].get("id")
     return {"sent": True, "messageId": msg_id, "mode": "cloud_api"}
+
+
+def send_whatsapp_image(settings: Settings, to: str, image: bytes, *, property_id: str) -> dict[str, Any]:
+    recipient = normalize_whatsapp_recipient(to)
+    if not recipient:
+        raise ValueError("Invalid WhatsApp number")
+    if len(image) > 5_000_000:
+        raise ValueError("The bill image exceeds WhatsApp's 5 MB limit.")
+
+    if settings.WHATSAPP_PROVIDER == "baileys":
+        result = send_baileys_image(settings, property_id, to, image)
+        return {"sent": True, "messageId": result["messageId"], "mode": "baileys"}
+    if settings.WHATSAPP_PROVIDER != "cloud":
+        raise ValueError("WhatsApp is not configured for this hotel.")
+    token, phone_number_id = settings.WHATSAPP_ACCESS_TOKEN.strip(), settings.WHATSAPP_PHONE_NUMBER_ID.strip()
+    if not token or not phone_number_id:
+        raise ValueError("WhatsApp Business API is not configured on the server")
+
+    version = settings.WHATSAPP_GRAPH_VERSION.lstrip("/")
+    url = f"https://graph.facebook.com/{version}/{phone_number_id}"
+    with httpx.Client(timeout=30.0, headers={"Authorization": f"Bearer {token}"}) as client:
+        media = _image_api_result(client.post(
+            f"{url}/media",
+            data={"messaging_product": "whatsapp"},
+            files={"file": ("stay-bill.png", image, "image/png")},
+        ))
+        if not media.get("id"):
+            raise ValueError("WhatsApp did not accept the image upload.")
+        payload = _image_api_result(client.post(
+            f"{url}/messages",
+            json={"messaging_product": "whatsapp", "to": recipient, "type": "image", "image": {"id": media["id"]}},
+        ))
+    messages = payload.get("messages") or []
+    if not messages or not isinstance(messages[0], dict) or not messages[0].get("id"):
+        raise ValueError("WhatsApp did not accept the image.")
+    return {"sent": True, "messageId": messages[0]["id"], "mode": "cloud_api"}
+
+
+def _image_api_result(response: httpx.Response) -> dict[str, Any]:
+    payload = response.json() if response.content else {}
+    if response.is_error:
+        error = payload.get("error") if isinstance(payload, dict) else None
+        message = error.get("message") if isinstance(error, dict) else None
+        raise ValueError(message or f"WhatsApp image request failed ({response.status_code})")
+    if not isinstance(payload, dict):
+        raise ValueError("WhatsApp returned an invalid image response.")
+    return payload

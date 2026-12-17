@@ -14,6 +14,9 @@ from app.domains.hotel.router import router as hotel_api_router
 from app.domains.restaurant.router import router as restaurant_router
 from app.domains.school.router import router as school_router
 from app.shared.products import router as products_router
+from app.domains.payments.router import gateway_router as payment_gateway_router
+from app.domains.payments.router import payment_router as payments_api_router
+from app.domains.payments.router import webhook_router as payment_webhook_router
 
 
 def _legacy_version_prefixes() -> tuple[str, ...]:
@@ -30,6 +33,9 @@ def register_routes(app: FastAPI) -> None:
         app.include_router(admin_public_router, prefix=prefix)
         app.include_router(products_router, prefix=prefix)
         app.include_router(admin_auth_router, prefix=f"{prefix}/admin")
+        app.include_router(payment_gateway_router, prefix=prefix)
+        app.include_router(payments_api_router, prefix=prefix)
+        app.include_router(payment_webhook_router, prefix=prefix)
         for hotel_prefix in (f"{prefix}/products/hotel",):
             app.include_router(hotel_api_router, prefix=hotel_prefix)
         for hotel_public_prefix in (f"{prefix}/public/hotel",):

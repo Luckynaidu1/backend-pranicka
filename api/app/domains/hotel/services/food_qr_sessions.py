@@ -13,9 +13,10 @@ from sqlalchemy.orm import Session
 
 from app.core.config import Settings
 from app.core.crypto.payload_encryption import maybe_attach_payload_key
-from app.db.models.hotel import HotelFoodOrder
+from app.db.models.hotel import HotelFoodOrder, HotelNotification
 from app.domains.hotel.services import operations as ops
 from app.domains.hotel.services import food_db
+from app.domains.hotel.services.booking_bills import active_food_booking
 
 FOOD_SESSION_TTL_SECONDS = 30 * 60
 FOOD_GUEST_AUDIENCE = "hotel-food-guest"
@@ -37,6 +38,7 @@ class FoodGuestContext:
     qr_token: str
     room_id: Optional[str] = None
     room_number: Optional[str] = None
+    booking_id: Optional[str] = None
 
 
 def sign_food_guest_session(settings: Settings, ctx: FoodGuestContext) -> tuple[str, datetime]:
@@ -59,6 +61,8 @@ def sign_food_guest_session(settings: Settings, ctx: FoodGuestContext) -> tuple[
         payload["room"] = ctx.room_id
     if ctx.room_number:
         payload["roomNumber"] = ctx.room_number
+    if ctx.booking_id:
+        payload["bookingId"] = ctx.booking_id
     token = jwt.encode(payload, settings.JWT_ACCESS_SECRET, algorithm="HS256")
     return token, expires
 
@@ -84,6 +88,7 @@ def parse_food_guest_session(settings: Settings, bearer: str) -> Optional[FoodGu
         return None
     room_id = payload.get("room")
     room_number = payload.get("roomNumber")
+    booking_id = payload.get("bookingId")
     return FoodGuestContext(
         session_id=sub,
         organization_id=org,
@@ -92,6 +97,7 @@ def parse_food_guest_session(settings: Settings, bearer: str) -> Optional[FoodGu
         qr_token=qr,
         room_id=str(room_id) if isinstance(room_id, str) and room_id else None,
         room_number=str(room_number) if isinstance(room_number, str) and room_number else None,
+        booking_id=booking_id if isinstance(booking_id, str) else None,
     )
 
 
@@ -146,6 +152,7 @@ def create_food_session_from_qr(db: Session, settings: Settings, qr_token: str) 
         qr_token=qr.token,
         room_id=qr.room_external_id,
         room_number=qr.room_number,
+        booking_id=active_food_booking(db, prop, qr.room_external_id, qr.room_number),
     )
     session_token, expires = sign_food_guest_session(settings, ctx)
     return maybe_attach_payload_key(
@@ -236,6 +243,7 @@ def place_food_pos_order(
         raise ValueError("Property not found")
 
     order_id = f"fo-{secrets.token_hex(6)}"
+    booking_id = active_food_booking(db, prop, None, (room_number or "").strip())
     order = HotelFoodOrder(
         external_id=order_id,
         organization_id=org_uuid,
@@ -251,6 +259,7 @@ def place_food_pos_order(
         source="pos",
         sale_name=name,
         placed_by=(placed_by or "").strip() or None,
+        guest_meta={"bookingId": booking_id, "billPayment": "review"},
     )
     api = food_db.insert_food_order(db, order)
     return {
@@ -372,15 +381,6 @@ def place_food_guest_order(
     settings: Optional[Settings] = None,
     guest_meta: Optional[dict[str, Any]] = None,
 ) -> dict[str, Any]:
-    if settings and _razorpay_required(settings):
-        checkout = food_db.consume_verified_checkout(db, ctx.session_id)
-        if not checkout:
-            raise ValueError("Complete payment before placing this order.")
-        if not food_db.cart_items_match(checkout.cart_items if isinstance(checkout.cart_items, list) else [], items):
-            raise ValueError("Order items do not match paid cart.")
-        checkout.payment_verified = False
-        db.commit()
-
     normalized, total = _normalize_order_lines(items)
     org_uuid = uuid.UUID(ctx.organization_id)
     prop = food_db.resolve_property_row(db, org_uuid, ctx.property_external_id)
@@ -389,6 +389,25 @@ def place_food_guest_order(
 
     order_id = f"fo-{secrets.token_hex(6)}"
     meta = dict(guest_meta) if isinstance(guest_meta, dict) else {}
+    current_booking_id = active_food_booking(db, prop, ctx.room_id, ctx.room_number)
+    meta["bookingId"] = ctx.booking_id if ctx.booking_id == current_booking_id else None
+    meta["billPayment"] = "review"
+    if meta.get("paymentMethod") == "room":
+        if not meta["bookingId"]:
+            raise ValueError("Scan the room QR again to charge an active stay, or choose online payment.")
+        meta["billPayment"] = "room"
+    else:
+        food_db.ensure_legacy_json_import(db)
+        checkout = food_db.consume_verified_checkout(db, ctx.session_id)
+        if checkout and checkout.property_id == prop.id:
+            if not food_db.cart_items_match(checkout.cart_items if isinstance(checkout.cart_items, list) else [], items):
+                raise ValueError("Order items do not match paid cart.")
+            if checkout.total_paise != Decimal(str(total)) * 100:
+                raise ValueError("Order total does not match the verified payment.")
+            checkout.payment_verified = False
+            meta["billPayment"] = "paid"
+        elif settings and _razorpay_required(settings):
+            raise ValueError("Complete payment before placing this order.")
     order = HotelFoodOrder(
         external_id=order_id,
         organization_id=org_uuid,
@@ -415,3 +434,33 @@ def place_food_guest_order(
         "roomNumber": ctx.room_number,
         "createdAt": api.get("createdAt"),
     }
+
+
+def submit_food_guest_room_query(db: Session, ctx: FoodGuestContext, message: str) -> dict[str, Any]:
+    text = (message or "").strip()
+    if len(text) < 3:
+        raise ValueError("Please describe your issue (at least 3 characters)")
+    if len(text) > 2000:
+        raise ValueError("Message is too long")
+    try:
+        org_id = uuid.UUID(ctx.organization_id)
+    except (ValueError, TypeError) as exc:
+        raise ValueError("Invalid session") from exc
+    prop = ops.resolve_property_for_org(db, org_id, ctx.property_external_id)
+    if not prop:
+        raise ValueError("Property not found")
+    room_label = f"Room {ctx.room_number}" if ctx.room_number else (ctx.room_id or "Room")
+    title = f"Guest query — {room_label}"
+    external_id = ops.new_external_id("n")
+    row = HotelNotification(
+        property_id=prop.id,
+        external_id=external_id,
+        title=title,
+        body=text,
+        read=False,
+    )
+    db.add(row)
+    db.commit()
+    db.refresh(row)
+    created = row.created_at.isoformat() if row.created_at else datetime.now(timezone.utc).isoformat()
+    return {"notificationId": external_id, "title": title, "createdAt": created}

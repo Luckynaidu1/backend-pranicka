@@ -59,3 +59,22 @@ def send_baileys_message(settings: Settings, property_id: str, to: str, message:
         err = payload.get("error") if isinstance(payload, dict) else None
         raise ValueError(err or f"Baileys send failed ({r.status_code})")
     return r.json()
+
+
+def send_baileys_image(settings: Settings, property_id: str, to: str, image: bytes) -> dict[str, Any]:
+    ensure_baileys_bridge(settings)
+    base = bridge_base_url(settings)
+    response = httpx.post(
+        f"{base}/send-image?session={_session_q(property_id)}",
+        content=image,
+        headers={"Content-Type": "image/png", "X-WhatsApp-Recipient": to},
+        timeout=60.0,
+    )
+    if response.status_code >= 400:
+        payload = response.json() if response.content else {}
+        err = payload.get("error") if isinstance(payload, dict) else None
+        raise ValueError(err or f"WhatsApp image send failed ({response.status_code})")
+    result = response.json()
+    if not result.get("sent") or not result.get("messageId"):
+        raise ValueError("WhatsApp did not accept the image.")
+    return result

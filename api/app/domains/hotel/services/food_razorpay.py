@@ -141,8 +141,11 @@ def verify_razorpay_webhook_signature(settings: Settings, body: bytes, signature
         raise HTTPException(status_code=400, detail="Invalid webhook signature")
 
 
-def handle_razorpay_webhook_event(db, event: dict[str, Any]) -> None:
+def handle_razorpay_webhook_event(db, event: dict[str, Any], *, settings: Settings | None = None) -> None:
+    from sqlalchemy import select
+
     from app.db.models.hotel import HotelRazorpayWebhookEvent
+    from app.db.models.payments import PaymentTransaction
     from app.domains.hotel.services import food_db
 
     event_id = str(event.get("id") or event.get("event_id") or "").strip()
@@ -155,11 +158,31 @@ def handle_razorpay_webhook_event(db, event: dict[str, Any]) -> None:
     payment_entity = ((payload.get("payment") or {}).get("entity")) or {}
     order_id = str(payment_entity.get("order_id") or "").strip()
     payment_id = str(payment_entity.get("id") or "").strip()
+    amount = int(payment_entity.get("amount") or 0)
     if not order_id or not payment_id:
         return
-    food_db.mark_checkout_payment_verified(
-        db, razorpay_order_id=order_id, razorpay_payment_id=payment_id
-    )
+
+    txn = db.scalar(select(PaymentTransaction).where(PaymentTransaction.gateway_order_id == order_id))
+    if txn and settings is not None:
+        from app.domains.payments.services import payment_service as pay_svc
+
+        if txn.payment_status != "SUCCESS":
+            if amount and amount != txn.amount:
+                return
+            pay_svc.apply_verification(
+                db,
+                settings,
+                txn,
+                True,
+                gateway_transaction_id=payment_id,
+                gateway_order_id=order_id,
+                failure_reason=None,
+                raw=payment_entity if isinstance(payment_entity, dict) else {},
+            )
+    else:
+        food_db.mark_checkout_payment_verified(
+            db, razorpay_order_id=order_id, razorpay_payment_id=payment_id
+        )
     if event_id:
         db.add(HotelRazorpayWebhookEvent(event_id=event_id, event_type=name))
         db.commit()

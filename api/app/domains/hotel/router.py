@@ -2,11 +2,12 @@
 from __future__ import annotations
 
 import json
+import logging
 import uuid
 from datetime import date as date_type
 from typing import Any, Optional
 
-from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, UploadFile
+from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.responses import Response
 from sqlalchemy.orm import Session
 
@@ -14,7 +15,10 @@ from app.core.config import Settings, get_settings
 from app.core.auth.deps import AuthContext, forbid_viewer_mutations, require_food_guest_auth
 from app.core.auth.hotel import require_hotel_auth
 from app.core.database import get_db
+from app.db.models.hotel import HotelProperty
 from app.domains.hotel.services import operations as ops
+from app.domains.hotel.services.booking_bill_image import render_booking_bill_image
+from app.domains.hotel.services.booking_bills import booking_bill, send_booking_bill_whatsapp
 from app.domains.hotel.services.errors import (
     HotelConflictError,
     HotelNotFoundError,
@@ -27,6 +31,8 @@ from app.domains.hotel.services.guest_invites import (
     get_public_guest_invite,
     guest_invite_razorpay_create_order,
     guest_invite_razorpay_verify_payment,
+    submit_guest_check_in,
+    upload_guest_invite_id_proof,
 )
 from app.domains.hotel.services.food_menu import (
     create_menu_category,
@@ -55,18 +61,19 @@ from app.domains.hotel.services.food_qr_sessions import (
     list_kitchen_food_orders,
     mark_food_session_payment_verified,
     place_food_guest_order,
-    prepare_guest_checkout_for_razorpay,
-    store_guest_razorpay_checkout,
     place_food_pos_order,
+    submit_food_guest_room_query,
     update_food_order_status,
 )
-from app.domains.hotel.services.id_proof import store_id_proof_binary_upload
+from app.domains.hotel.services.id_proof import store_id_proof_batch_binary_upload, store_id_proof_binary_upload
 from app.infrastructure.storage.s3 import content_disposition_attachment
 from app.domains.hotel.services import reservations as res_svc
 from app.domains.hotel.services.pms_store_ops import (
     create_inventory_item,
     get_inventory_item,
+    create_manual_expenditure,
     create_water_tanker,
+    delete_manual_expenditure,
     expenditure_summary,
     list_inventory_alerts,
     list_inventory_items,
@@ -94,21 +101,30 @@ from app.domains.hotel.services.whatsapp import (
 )
 
 from app.domains.hotel.schemas import (
+    BookingBillWhatsAppBody,
     BookingBody,
+    BookingPatchBody,
     BookingExtendBody,
     CategoryBody,
     EmployeeLoginBody,
     GuestBookCompleteBody,
+    GuestCheckInSubmissionBody,
+    GuestInvitePaymentInitiateBody,
+    GuestInvitePaymentVerifyBody,
     GuestInviteRazorpayCreateOrderBody,
+    ReceptionCheckInCompleteBody,
     GuestUpsertBody,
     GuestInviteBody,
     FoodGuestOrderBody,
+    FoodGuestRoomQueryBody,
     FoodMenuCategoryBody,
     FoodMenuMenuCategoryBody,
     FoodMenuEntryBody,
     FoodMenuReplaceBody,
     FoodOrderStatusBody,
     FoodPosOrderBody,
+    FoodGuestPaymentInitiateBody,
+    FoodGuestPaymentVerifyBody,
     FoodRazorpayCreateOrderBody,
     FoodRazorpayVerifyBody,
     HotelRazorpayCreateOrderBody,
@@ -356,6 +372,132 @@ def guest_invite_public(token: str, db: Session = Depends(get_db)) -> dict:
     return data
 
 
+@public_router.post("/guest-invites/{token}/submit-check-in")
+def guest_invite_submit_check_in(
+    token: str,
+    body: GuestCheckInSubmissionBody,
+    db: Session = Depends(get_db),
+) -> dict:
+    try:
+        return submit_guest_check_in(db, token, body.model_dump())
+    except (HotelNotFoundError, HotelValidationError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@public_router.post("/guest-invites/{token}/id-proof-document")
+async def guest_invite_id_proof_document_upload(
+    token: str,
+    file: UploadFile = File(...),
+    db: Session = Depends(get_db),
+) -> dict:
+    """Multipart ID upload for guest QR flows (avoids huge base64 JSON on submit)."""
+    payload = await file.read()
+    try:
+        return upload_guest_invite_id_proof(
+            db,
+            token,
+            file_name=file.filename or "id-document",
+            content_type=file.content_type or "application/octet-stream",
+            payload=payload,
+        )
+    except HotelValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+
+
+@public_router.get("/guest-invites/{token}/payments/gateways/active")
+def guest_invite_payment_gateways(
+    token: str,
+    db: Session = Depends(get_db),
+    settings: Settings = Depends(get_settings),
+) -> list:
+    from app.domains.payments.services import guest_invite_payments as gip
+
+    try:
+        return gip.list_invite_active_gateways(db, settings, token)
+    except HTTPException:
+        raise
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@public_router.get("/guest-invites/{token}/payments/quote")
+def guest_invite_payment_quote(
+    token: str,
+    guestsCount: int = Query(1, ge=1),
+    checkIn: str | None = Query(None),
+    checkOut: str | None = Query(None),
+    db: Session = Depends(get_db),
+) -> dict:
+    from app.domains.payments.services import guest_invite_payments as gip
+
+    try:
+        return gip.quote_invite_payment(
+            db, token, guests_count=guestsCount, check_in=checkIn, check_out=checkOut
+        )
+    except HTTPException:
+        raise
+
+
+@public_router.post("/guest-invites/{token}/payments/initiate")
+def guest_invite_payment_initiate(
+    token: str,
+    body: GuestInvitePaymentInitiateBody,
+    db: Session = Depends(get_db),
+    settings: Settings = Depends(get_settings),
+) -> dict:
+    from app.domains.payments.services import guest_invite_payments as gip
+
+    try:
+        return gip.initiate_invite_checkout(
+            db,
+            settings,
+            token,
+            guests_count=body.guestsCount,
+            gateway_name=body.gateway_name,
+            idempotency_key=body.idempotency_key,
+            check_in=body.checkIn,
+            check_out=body.checkOut,
+        )
+    except HTTPException:
+        raise
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@public_router.post("/guest-invites/{token}/payments/{transaction_id}/verify")
+def guest_invite_payment_verify(
+    token: str,
+    transaction_id: uuid.UUID,
+    body: GuestInvitePaymentVerifyBody,
+    db: Session = Depends(get_db),
+    settings: Settings = Depends(get_settings),
+) -> dict:
+    from app.domains.payments.services import guest_invite_payments as gip
+
+    return gip.verify_invite_checkout(
+        db,
+        settings,
+        token,
+        transaction_id=transaction_id,
+        gateway_order_id=body.gateway_order_id,
+        gateway_payment_id=body.gateway_payment_id,
+        gateway_signature=body.gateway_signature,
+    )
+
+
+@public_router.get("/guest-invites/{token}/payments/{transaction_id}/status")
+def guest_invite_payment_status(
+    token: str,
+    transaction_id: uuid.UUID,
+    db: Session = Depends(get_db),
+) -> dict:
+    from app.domains.payments.services import guest_invite_payments as gip
+
+    return gip.invite_payment_status(db, token, transaction_id)
 
 
 @public_router.post("/guest-invites/{token}/complete-booking")
@@ -528,7 +670,7 @@ async def razorpay_webhook(
     except json.JSONDecodeError as exc:
         raise HTTPException(status_code=400, detail="Invalid webhook JSON") from exc
     if isinstance(event, dict):
-        handle_razorpay_webhook_event(db, event)
+        handle_razorpay_webhook_event(db, event, settings=settings)
     return {"status": "ok"}
 
 
@@ -598,6 +740,95 @@ def food_guest_order_place(
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
+@router.post("/food-guest/room-queries")
+def food_guest_room_query(
+    body: FoodGuestRoomQueryBody,
+    food: FoodGuestContext = Depends(require_food_guest_auth),
+    db: Session = Depends(get_db),
+) -> dict:
+    try:
+        return submit_food_guest_room_query(db, food, body.message)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.get("/food-guest/payments/gateways/active")
+def food_guest_active_gateways(
+    food: FoodGuestContext = Depends(require_food_guest_auth),
+    settings: Settings = Depends(get_settings),
+    db: Session = Depends(get_db),
+) -> list:
+    from app.domains.payments.services import guest_food_payments as gfp
+
+    return gfp.list_food_guest_active_gateways(db, settings, food)
+
+
+@router.post("/food-guest/payments/initiate")
+def food_guest_payment_initiate(
+    body: FoodGuestPaymentInitiateBody,
+    food: FoodGuestContext = Depends(require_food_guest_auth),
+    settings: Settings = Depends(get_settings),
+    db: Session = Depends(get_db),
+) -> dict:
+    from app.domains.payments.services import guest_food_payments as gfp
+
+    items = [line.model_dump() for line in body.items]
+    return gfp.initiate_food_guest_checkout(
+        db,
+        settings,
+        food,
+        items=items,
+        gateway_name=body.gateway_name,
+        payment_method=body.payment_method,
+        idempotency_key=body.idempotency_key,
+        redirect_url=body.redirect_url,
+    )
+
+
+@router.get("/food-guest/payments/{transaction_id}/status")
+def food_guest_payment_status(
+    transaction_id: uuid.UUID,
+    food: FoodGuestContext = Depends(require_food_guest_auth),
+    db: Session = Depends(get_db),
+) -> dict:
+    from app.domains.payments.services import guest_food_payments as gfp
+
+    return gfp.food_guest_payment_status(db, food, transaction_id)
+
+
+@router.post("/food-guest/payments/{transaction_id}/confirm")
+def food_guest_payment_confirm(
+    transaction_id: uuid.UUID,
+    food: FoodGuestContext = Depends(require_food_guest_auth),
+    settings: Settings = Depends(get_settings),
+    db: Session = Depends(get_db),
+) -> dict:
+    from app.domains.payments.services import guest_food_payments as gfp
+
+    return gfp.confirm_food_guest_checkout(db, settings, food, transaction_id=transaction_id)
+
+
+@router.post("/food-guest/payments/{transaction_id}/verify")
+def food_guest_payment_verify(
+    transaction_id: uuid.UUID,
+    body: FoodGuestPaymentVerifyBody,
+    food: FoodGuestContext = Depends(require_food_guest_auth),
+    settings: Settings = Depends(get_settings),
+    db: Session = Depends(get_db),
+) -> dict:
+    from app.domains.payments.services import guest_food_payments as gfp
+
+    return gfp.verify_food_guest_checkout(
+        db,
+        settings,
+        food,
+        transaction_id=transaction_id,
+        gateway_order_id=body.gateway_order_id,
+        gateway_payment_id=body.gateway_payment_id,
+        gateway_signature=body.gateway_signature,
+    )
+
+
 @router.post("/food-guest/razorpay/create-order")
 def food_guest_razorpay_create_order(
     body: FoodRazorpayCreateOrderBody,
@@ -605,24 +836,10 @@ def food_guest_razorpay_create_order(
     settings: Settings = Depends(get_settings),
     db: Session = Depends(get_db),
 ) -> dict:
+    from app.domains.payments.services import guest_food_payments as gfp
+
     items = [line.model_dump() for line in body.items]
-    amount_paise, normalized, property_id = prepare_guest_checkout_for_razorpay(db, food, items)
-    receipt = (body.receipt or f"fs_{food.session_id}")[:40]
-    order = create_food_razorpay_order(
-        settings,
-        amount=amount_paise,
-        currency=body.currency,
-        receipt=receipt,
-    )
-    store_guest_razorpay_checkout(
-        db,
-        food,
-        property_id,
-        normalized,
-        amount_paise,
-        order["order_id"],
-    )
-    return order
+    return gfp.initiate_food_guest_checkout(db, settings, food, items=items, gateway_name="razorpay")
 
 
 @router.post("/food-guest/razorpay/verify-payment")
@@ -632,6 +849,37 @@ def food_guest_razorpay_verify_payment(
     settings: Settings = Depends(get_settings),
     db: Session = Depends(get_db),
 ) -> dict:
+    from sqlalchemy import select
+
+    from app.db.models.payments import PaymentTransaction
+    from app.domains.payments.services import guest_food_payments as gfp
+
+    if body.transaction_id:
+        return gfp.verify_food_guest_checkout(
+            db,
+            settings,
+            food,
+            transaction_id=uuid.UUID(body.transaction_id),
+            gateway_order_id=body.razorpay_order_id,
+            gateway_payment_id=body.razorpay_payment_id,
+            gateway_signature=body.razorpay_signature,
+        )
+    txn = db.scalar(
+        select(PaymentTransaction).where(
+            PaymentTransaction.gateway_order_id == body.razorpay_order_id.strip(),
+            PaymentTransaction.order_id == food.session_id,
+        )
+    )
+    if txn:
+        return gfp.verify_food_guest_checkout(
+            db,
+            settings,
+            food,
+            transaction_id=txn.id,
+            gateway_order_id=body.razorpay_order_id,
+            gateway_payment_id=body.razorpay_payment_id,
+            gateway_signature=body.razorpay_signature,
+        )
     result = verify_food_razorpay_payment(
         settings,
         razorpay_order_id=body.razorpay_order_id,
@@ -867,6 +1115,7 @@ def pms_inventory_items_list(
     date_from: Optional[str] = Query(None, description="Alias for activity_from (ops period bar)"),
     date_to: Optional[str] = Query(None, description="Alias for activity_to (ops period bar)"),
     include_activity: bool = Query(False),
+    activity_limit: int = Query(150, ge=1, le=500),
     db: Session = Depends(get_db),
     auth: AuthContext = Depends(require_hotel_auth),
 ) -> dict:
@@ -895,6 +1144,7 @@ def pms_inventory_items_list(
             activity_from=act_start,
             activity_to=act_end,
             include_activity=include_activity,
+            activity_limit=activity_limit,
         )
     except HotelValidationError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
@@ -1033,6 +1283,40 @@ def pms_expenditure_summary(
             raise HTTPException(status_code=400, detail="Invalid to date") from exc
     try:
         return expenditure_summary(db, prop, date_from=start, date_to=end, items=item)
+    except HotelValidationError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except Exception as exc:
+        _handle(exc)
+    raise AssertionError("unreachable")
+
+
+@router.post("/properties/{property_id}/pms/expenditure/entries")
+def pms_create_expenditure_entry(
+    property_id: str,
+    body: dict,
+    db: Session = Depends(get_db),
+    auth: AuthContext = Depends(require_hotel_auth),
+) -> dict:
+    prop = _property_or_404(db, auth, property_id)
+    try:
+        return create_manual_expenditure(db, prop, body)
+    except HotelValidationError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except Exception as exc:
+        _handle(exc)
+    raise AssertionError("unreachable")
+
+
+@router.delete("/properties/{property_id}/pms/expenditure/entries/{entry_id}")
+def pms_delete_expenditure_entry(
+    property_id: str,
+    entry_id: str,
+    db: Session = Depends(get_db),
+    auth: AuthContext = Depends(require_hotel_auth),
+) -> dict:
+    prop = _property_or_404(db, auth, property_id)
+    try:
+        return delete_manual_expenditure(db, prop, entry_id)
     except HotelValidationError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     except Exception as exc:
@@ -1232,6 +1516,47 @@ async def guest_id_proof_binary_upload(
         raise
 
 
+@router.post("/properties/{property_id}/guests/id-proof-documents")
+async def guest_id_proof_batch_upload(
+    property_id: str,
+    slots: str = Form(...),
+    files: list[UploadFile] = File(...),
+    db: Session = Depends(get_db),
+    auth: AuthContext = Depends(require_hotel_auth),
+) -> dict:
+    """Upload multiple ID documents in one multipart request (primary + companions)."""
+    forbid_viewer_mutations(auth)
+    prop = _property_or_404(db, auth, property_id)
+    try:
+        slot_list = json.loads(slots)
+    except json.JSONDecodeError as exc:
+        raise HTTPException(status_code=400, detail="Invalid slots JSON") from exc
+    if not isinstance(slot_list, list) or len(slot_list) != len(files):
+        raise HTTPException(status_code=400, detail="One slots entry required per file")
+    items: list[dict[str, Any]] = []
+    for slot, upload in zip(slot_list, files):
+        if not isinstance(slot, dict):
+            raise HTTPException(status_code=400, detail="Each slot must be an object")
+        payload = await upload.read()
+        items.append(
+            {
+                "guestId": slot.get("guestId"),
+                "fileName": upload.filename or "id-document",
+                "contentType": upload.content_type or "application/octet-stream",
+                "payload": payload,
+            }
+        )
+    try:
+        documents = store_id_proof_batch_binary_upload(
+            property_external_id=prop.external_id,
+            items=items,
+        )
+    except Exception as exc:
+        _handle(exc)
+        raise
+    return {"documents": documents}
+
+
 @router.get("/properties/{property_id}/room-availability")
 def room_availability(
     property_id: str,
@@ -1254,6 +1579,21 @@ def room_availability(
             floor=floor,
             q=q,
         )
+    except Exception as exc:
+        _handle(exc)
+    raise AssertionError("unreachable")
+
+
+@router.post("/properties/{property_id}/reservations/advance-quote")
+def reservation_advance_quote(
+    property_id: str,
+    body: MultiReservationBody,
+    db: Session = Depends(get_db),
+    auth: AuthContext = Depends(require_hotel_auth),
+) -> dict:
+    prop = _property_or_404(db, auth, property_id)
+    try:
+        return res_svc.quote_reservation_pricing(db, prop, body.model_dump())
     except Exception as exc:
         _handle(exc)
     raise AssertionError("unreachable")
@@ -1289,6 +1629,78 @@ def reservation_get(
     return row
 
 
+def _background_notify_check_in(property_db_id: uuid.UUID, booking_external_id: str) -> None:
+    from app.db.session import SessionLocal
+
+    db = SessionLocal()
+    try:
+        prop = db.get(HotelProperty, property_db_id)
+        if not prop:
+            return
+        settings = get_settings()
+        notify_booking_stay_event(db, settings, prop, booking_external_id, "check_in")
+    except Exception:
+        logger.exception("background owner check-in WhatsApp notify failed")
+    finally:
+        db.close()
+
+
+@router.post("/properties/{property_id}/reception/check-in")
+async def reception_check_in_complete(
+    property_id: str,
+    background_tasks: BackgroundTasks,
+    db: Session = Depends(get_db),
+    auth: AuthContext = Depends(require_hotel_auth),
+    payload: str = Form(...),
+    fileSlots: str = Form(default="[]"),
+    files: list[UploadFile] = File(default=[]),
+) -> dict:
+    """One request: optional ID files (multipart) + guest, booking, and check-in."""
+    forbid_viewer_mutations(auth)
+    prop = _property_or_404(db, auth, property_id)
+    try:
+        body = ReceptionCheckInCompleteBody.model_validate(json.loads(payload))
+    except (json.JSONDecodeError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail="Invalid reception check-in payload") from exc
+    try:
+        slot_list = json.loads(fileSlots)
+    except json.JSONDecodeError as exc:
+        raise HTTPException(status_code=400, detail="Invalid fileSlots JSON") from exc
+    if not isinstance(slot_list, list):
+        raise HTTPException(status_code=400, detail="fileSlots must be a JSON array")
+    if len(slot_list) != len(files):
+        raise HTTPException(status_code=400, detail="One fileSlots entry required per uploaded file")
+
+    multipart_uploads: list[dict[str, Any]] = []
+    for slot, upload in zip(slot_list, files):
+        if not isinstance(slot, dict):
+            raise HTTPException(status_code=400, detail="Each file slot must be an object")
+        raw = await upload.read()
+        multipart_uploads.append(
+            {
+                "role": slot.get("role"),
+                "memberIndex": slot.get("memberIndex"),
+                "fileName": upload.filename or "id-document",
+                "contentType": upload.content_type or "application/octet-stream",
+                "payload": raw,
+            }
+        )
+
+    try:
+        result = ops.complete_reception_check_in(
+            db,
+            prop,
+            body.model_dump(),
+            multipart_id_uploads=multipart_uploads or None,
+        )
+    except Exception as exc:
+        _handle(exc)
+        raise
+    booking_external_id = str(result["booking"]["id"])
+    background_tasks.add_task(_background_notify_check_in, prop.id, booking_external_id)
+    return {**result, "ownerWhatsapp": {"queued": True}}
+
+
 @router.post("/properties/{property_id}/bookings")
 def booking_create(
     property_id: str,
@@ -1300,6 +1712,23 @@ def booking_create(
     prop = _property_or_404(db, auth, property_id)
     try:
         return ops.create_hotel_booking(db, prop, body.model_dump())
+    except Exception as exc:
+        _handle(exc)
+    raise AssertionError("unreachable")
+
+
+@router.patch("/properties/{property_id}/bookings/{booking_id}")
+def booking_patch(
+    property_id: str,
+    booking_id: str,
+    body: BookingPatchBody,
+    db: Session = Depends(get_db),
+    auth: AuthContext = Depends(require_hotel_auth),
+) -> dict:
+    forbid_viewer_mutations(auth)
+    prop = _property_or_404(db, auth, property_id)
+    try:
+        return ops.patch_hotel_booking(db, prop, booking_id, body.model_dump(exclude_unset=True))
     except Exception as exc:
         _handle(exc)
     raise AssertionError("unreachable")
@@ -1361,21 +1790,159 @@ def booking_extend(
 def booking_check_out(
     property_id: str,
     booking_id: str,
+    photos: Optional[list[UploadFile]] = File(None),
     db: Session = Depends(get_db),
     auth: AuthContext = Depends(require_hotel_auth),
     settings: Settings = Depends(get_settings),
 ) -> dict:
     forbid_viewer_mutations(auth)
     prop = _property_or_404(db, auth, property_id)
+    if photos and len(photos) > 5:
+        raise HTTPException(status_code=422, detail="Upload up to 5 room photos.")
+
+    photo_data = []
+    max_photo_bytes = 5 * 1024 * 1024
+    for photo in photos or []:
+        content = photo.file.read(max_photo_bytes + 1)
+        if len(content) > max_photo_bytes:
+            raise HTTPException(status_code=413, detail="Each room photo must be 5 MB or smaller.")
+        content_type = _checkout_photo_content_type(content)
+        if content_type is None:
+            raise HTTPException(status_code=422, detail="Room photos must be JPEG, PNG or WebP images.")
+        photo_data.append((content_type, content))
+
     try:
-        ok = ops.check_out_hotel_booking(db, prop, booking_id)
+        ok = ops.check_out_hotel_booking(db, prop, booking_id, photos=photo_data)
     except Exception as exc:
         _handle(exc)
         raise
     if not ok:
         raise HTTPException(status_code=404, detail="Booking not found")
+    guest_bill_whatsapp = _send_checkout_bill(db, settings, prop, booking_id)
     owner_whatsapp = notify_booking_stay_event(db, settings, prop, booking_id, "check_out")
-    return {"ok": True, "ownerWhatsapp": owner_whatsapp}
+    return {"ok": True, "guestBillWhatsapp": guest_bill_whatsapp, "ownerWhatsapp": owner_whatsapp}
+
+
+def _send_checkout_bill(db: Session, settings: Settings, prop: HotelProperty, booking_id: str) -> dict:
+    try:
+        booking = ops._resolve_booking(db, prop.id, booking_id)
+        if not booking:
+            return {"sent": False, "reason": "send_failed"}
+        bill = booking_bill(db, prop, booking)
+        return send_booking_bill_whatsapp(settings, prop.external_id, bill)
+    except HotelValidationError:
+        return {"sent": False, "reason": "invalid_phone"}
+    except Exception as exc:
+        # Checkout has already committed. Clear a failed read transaction before the owner alert.
+        db.rollback()
+        logging.getLogger(__name__).warning("Checkout bill WhatsApp failed for booking %s (%s)", booking_id, type(exc).__name__)
+        return {"sent": False, "reason": "send_failed"}
+
+
+def _checkout_photo_content_type(content: bytes) -> str | None:
+    if content.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if content.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if content.startswith(b"RIFF") and content[8:12] == b"WEBP":
+        return "image/webp"
+    return None
+
+
+def _stay_bill(db: Session, auth: AuthContext, property_id: str, booking_id: str) -> tuple[str, dict]:
+    prop = _property_or_404(db, auth, property_id)
+    booking = ops._resolve_booking(db, prop.id, booking_id)
+    if not booking:
+        raise HTTPException(status_code=404, detail="Booking not found")
+    try:
+        return prop.external_id, booking_bill(db, prop, booking)
+    except (HotelNotFoundError, HotelValidationError) as exc:
+        _handle(exc)
+        raise AssertionError("unreachable") from exc
+
+
+@router.get("/properties/{property_id}/bookings/{booking_id}/bill")
+def booking_bill_preview(
+    property_id: str,
+    booking_id: str,
+    db: Session = Depends(get_db),
+    auth: AuthContext = Depends(require_hotel_auth),
+) -> dict:
+    return _stay_bill(db, auth, property_id, booking_id)[1]
+
+
+@router.get("/properties/{property_id}/bookings/{booking_id}/bill/image")
+def booking_bill_image_download(
+    property_id: str,
+    booking_id: str,
+    db: Session = Depends(get_db),
+    auth: AuthContext = Depends(require_hotel_auth),
+) -> Response:
+    _, bill = _stay_bill(db, auth, property_id, booking_id)
+    return Response(
+        render_booking_bill_image(bill),
+        media_type="image/png",
+        headers={
+            "Cache-Control": "private, no-store",
+            "Content-Disposition": content_disposition_attachment(f"stay-bill-{bill['bookingId']}.png"),
+        },
+    )
+
+
+@router.post("/properties/{property_id}/bookings/{booking_id}/bill/whatsapp")
+def booking_bill_send_whatsapp(
+    property_id: str,
+    booking_id: str,
+    body: Optional[BookingBillWhatsAppBody] = None,
+    db: Session = Depends(get_db),
+    auth: AuthContext = Depends(require_hotel_auth),
+    settings: Settings = Depends(get_settings),
+) -> dict:
+    forbid_viewer_mutations(auth)
+    branch, bill = _stay_bill(db, auth, property_id, booking_id)
+    try:
+        return send_booking_bill_whatsapp(settings, branch, bill, to=body.to if body else None)
+    except (HotelValidationError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.get("/properties/{property_id}/bookings/{booking_id}/checkout-photos")
+def checkout_photo_list(
+    property_id: str,
+    booking_id: str,
+    db: Session = Depends(get_db),
+    auth: AuthContext = Depends(require_hotel_auth),
+) -> dict:
+    prop = _property_or_404(db, auth, property_id)
+    booking = ops._resolve_booking(db, prop.id, booking_id)
+    if not booking:
+        raise HTTPException(status_code=404, detail="Booking not found")
+    return {"positions": ops.list_checkout_photo_positions(db, booking.id)}
+
+
+@router.get("/properties/{property_id}/bookings/{booking_id}/checkout-photos/{position}")
+def checkout_photo_download(
+    property_id: str,
+    booking_id: str,
+    position: int,
+    db: Session = Depends(get_db),
+    auth: AuthContext = Depends(require_hotel_auth),
+) -> Response:
+    prop = _property_or_404(db, auth, property_id)
+    booking = ops._resolve_booking(db, prop.id, booking_id)
+    photo = ops.get_checkout_photo(db, booking.id, position) if booking else None
+    if not photo:
+        raise HTTPException(status_code=404, detail="Room photo not found")
+    extension = {"image/jpeg": "jpg", "image/png": "png", "image/webp": "webp"}[photo.content_type]
+    return Response(
+        content=photo.content,
+        media_type=photo.content_type,
+        headers={
+            "Content-Disposition": content_disposition_attachment(f"room-photo-{position}.{extension}"),
+            "Cache-Control": "private, no-store",
+            "X-Content-Type-Options": "nosniff",
+        },
+    )
 
 
 @router.post("/properties/{property_id}/bookings/{booking_id}/cancel")
@@ -1423,18 +1990,45 @@ def hotel_razorpay_create_order(
     auth: AuthContext = Depends(require_hotel_auth),
     settings: Settings = Depends(get_settings),
 ) -> dict:
+    from app.domains.payments.schemas.gateway_schemas import PaymentInitiateIn
+    from app.domains.payments.services import payment_service as pay_svc
+
     forbid_viewer_mutations(auth)
-    _property_or_404(db, auth, property_id)
-    amount_paise = int(round(float(body.amountInr) * 100))
-    if amount_paise < 100:
-        raise HTTPException(status_code=400, detail="Minimum payment is ₹1")
-    receipt = (body.receipt or f"chk_{property_id}")[:40]
-    return create_food_razorpay_order(
-        settings,
-        amount=amount_paise,
-        currency="INR",
-        receipt=receipt,
+    prop = _property_or_404(db, auth, property_id)
+    org_id = uuid.UUID(str(auth.organization_id))
+    if not body.bookingId:
+        if body.amountInr is None:
+            raise HTTPException(status_code=400, detail="bookingId or amountInr is required")
+        amount_paise = int(round(float(body.amountInr) * 100))
+        receipt = (body.receipt or f"chk_{property_id}")[:40]
+        return create_food_razorpay_order(
+            settings,
+            amount=amount_paise,
+            currency="INR",
+            receipt=receipt,
+        )
+    pay_body = PaymentInitiateIn(
+        order_id=body.bookingId,
+        order_type="hotel_booking",
+        property_id=property_id,
+        gateway_name=body.gateway_name or "razorpay",
+        idempotency_key=body.idempotency_key,
     )
+    out = pay_svc.initiate_payment(db, settings, organization_id=org_id, property_row=prop, body=pay_body)
+    checkout = out.checkout or {}
+    if checkout.get("provider") == "razorpay":
+        return {
+            "order_id": checkout.get("order_id"),
+            "amount": checkout.get("amount"),
+            "currency": checkout.get("currency"),
+            "key_id": checkout.get("key_id"),
+            "transaction_id": str(out.transaction_id),
+        }
+    return {
+        "transaction_id": str(out.transaction_id),
+        "gateway_name": out.gateway_name,
+        "checkout": checkout,
+    }
 
 
 @router.post("/properties/{property_id}/razorpay/verify-payment")
@@ -1445,14 +2039,47 @@ def hotel_razorpay_verify_payment(
     auth: AuthContext = Depends(require_hotel_auth),
     settings: Settings = Depends(get_settings),
 ) -> dict:
+    from app.domains.payments.schemas.gateway_schemas import PaymentVerifyIn
+    from app.domains.payments.services import payment_service as pay_svc
+
     forbid_viewer_mutations(auth)
     _property_or_404(db, auth, property_id)
-    return verify_food_razorpay_payment(
+    org_id = uuid.UUID(str(auth.organization_id))
+    if body.transaction_id:
+        txn = pay_svc.get_transaction_for_org(db, uuid.UUID(body.transaction_id), org_id)
+    else:
+        from sqlalchemy import select
+
+        from app.db.models.payments import PaymentTransaction
+
+        txn = db.scalar(
+            select(PaymentTransaction).where(
+                PaymentTransaction.organization_id == org_id,
+                PaymentTransaction.gateway_order_id == body.razorpay_order_id.strip(),
+            )
+        )
+        if not txn:
+            return verify_food_razorpay_payment(
+                settings,
+                razorpay_order_id=body.razorpay_order_id,
+                razorpay_payment_id=body.razorpay_payment_id,
+                razorpay_signature=body.razorpay_signature,
+            )
+    status = pay_svc.verify_payment(
+        db,
         settings,
-        razorpay_order_id=body.razorpay_order_id,
-        razorpay_payment_id=body.razorpay_payment_id,
-        razorpay_signature=body.razorpay_signature,
+        txn,
+        PaymentVerifyIn(
+            gateway_order_id=body.razorpay_order_id,
+            gateway_payment_id=body.razorpay_payment_id,
+            gateway_signature=body.razorpay_signature,
+        ),
     )
+    return {
+        "verified": status.payment_status == "SUCCESS",
+        "razorpay_order_id": body.razorpay_order_id,
+        "razorpay_payment_id": body.razorpay_payment_id,
+    }
 
 
 

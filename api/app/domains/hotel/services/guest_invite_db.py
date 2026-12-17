@@ -13,6 +13,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.db.models.hotel import HotelGuestInvite, HotelProperty, HotelRoom, HotelRoomCategory
+from app.domains.hotel.services.check_in_intake import intake_from_json
 
 _APP_ROOT = Path(__file__).resolve().parents[4]
 _LEGACY_INVITES_FILE = _APP_ROOT / "var" / "local" / "hotel-guest-invites.json"
@@ -24,7 +25,7 @@ def _parse_date(value: str) -> date:
 
 
 def invite_to_api(row: HotelGuestInvite) -> dict[str, Any]:
-    return {
+    payload: dict[str, Any] = {
         "token": row.token,
         "organizationId": str(row.organization_id),
         "propertyExternalId": row.property_external_id,
@@ -36,7 +37,13 @@ def invite_to_api(row: HotelGuestInvite) -> dict[str, Any]:
         "status": row.status,
         "createdAt": row.created_at.isoformat() if row.created_at else "",
         "bookingId": row.booking_external_id,
+        "guestId": row.guest_external_id,
     }
+    if row.status in ("guest_submitted", "completed"):
+        intake = intake_from_json(row.intake_json)
+        if intake:
+            payload["intake"] = intake
+    return payload
 
 
 def ensure_legacy_invite_import(db: Session) -> None:
@@ -98,13 +105,21 @@ def ensure_legacy_invite_import(db: Session) -> None:
 def find_property_and_room(
     db: Session, organization_id: uuid.UUID, room_external_id: str
 ) -> Optional[tuple[HotelProperty, HotelRoom]]:
-    props = db.scalars(select(HotelProperty).where(HotelProperty.organization_id == organization_id)).all()
-    for prop in props:
-        rooms = db.scalars(select(HotelRoom).where(HotelRoom.property_id == prop.id)).all()
-        for room in rooms:
-            if room.external_id == room_external_id:
-                return prop, room
-    return None
+    room = db.scalar(
+        select(HotelRoom)
+        .join(HotelProperty, HotelRoom.property_id == HotelProperty.id)
+        .where(
+            HotelProperty.organization_id == organization_id,
+            HotelRoom.external_id == room_external_id,
+        )
+        .limit(1)
+    )
+    if not room:
+        return None
+    prop = db.get(HotelProperty, room.property_id)
+    if not prop:
+        return None
+    return prop, room
 
 
 def create_invite(

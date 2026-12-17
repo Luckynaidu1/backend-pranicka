@@ -19,6 +19,7 @@ from app.db.models.hotel import (
 )
 from app.domains.hotel.services.errors import HotelConflictError, HotelNotFoundError, HotelValidationError
 from app.domains.hotel.services.id_proof import validate_guest_id_proof_document
+from app.domains.hotel.services.reservation_advance import online_advance_paise_from_body
 from app.domains.hotel.services.operations import (
     ACTIVE_BOOKING,
     BOOKABLE_ROOM,
@@ -198,6 +199,7 @@ def _map_reservation(
         "taxAmount": _money(reservation.tax_amount),
         "totalAmount": _money(reservation.total_amount),
         "advancePaid": _money(reservation.advance_paid),
+        "pendingOnlineAdvancePaise": reservation.pending_online_advance_paise,
         "paymentReference": reservation.payment_reference,
         "paymentNotes": reservation.payment_notes,
         "rooms": room_lines,
@@ -216,6 +218,42 @@ def get_hotel_reservation(db: Session, property: HotelProperty, reservation_exte
         select(HotelBooking).where(HotelBooking.reservation_id == reservation.id).order_by(HotelBooking.external_id)
     ).all()
     return _map_reservation(db, property, reservation, list(allocations))
+
+
+def quote_reservation_pricing(db: Session, property: HotelProperty, body: Mapping[str, Any]) -> dict:
+    """Dry-run pricing for checkout (no persistence)."""
+    preview = dict(body)
+    preview["advancePaid"] = 0
+    preview["paymentMethod"] = "online"
+    check_in = str(body["checkIn"])[:10]
+    check_out = str(body["checkOut"])[:10]
+    nights = _nights(check_in, check_out)
+    room_lines = body.get("rooms") or []
+    subtotal = 0.0
+    for line in room_lines:
+        room = _resolve_room(db, property.id, str(line["roomId"]))
+        if not room:
+            raise HotelNotFoundError(f"Room not found: {line['roomId']}")
+        adults = int(line.get("adults") or 1)
+        children = int(line.get("children") or 0)
+        guests_count = adults + children
+        subtotal += _line_subtotal(room, nights, guests_count)
+    subtotal = round(subtotal, 2)
+    discount = max(0.0, float(body.get("discountAmount") or 0))
+    tax_amount = max(0.0, float(body.get("taxAmount") or 0))
+    if discount > subtotal:
+        raise HotelValidationError("Discount cannot exceed subtotal")
+    total = round(subtotal - discount + tax_amount, 2)
+    advance_paise = online_advance_paise_from_body(grand_total_inr=total, body=body)
+    return {
+        "subtotalAmount": subtotal,
+        "discountAmount": discount,
+        "taxAmount": tax_amount,
+        "totalAmount": total,
+        "advancePaise": advance_paise,
+        "advanceInr": advance_paise / 100.0,
+        "currency": "INR",
+    }
 
 
 def create_hotel_reservation(db: Session, property: HotelProperty, body: Mapping[str, Any]) -> dict:
@@ -239,8 +277,10 @@ def create_hotel_reservation(db: Session, property: HotelProperty, body: Mapping
     nights = _nights(check_in, check_out)
     today = date.today()
     discount = max(0.0, float(body.get("discountAmount") or 0))
-    advance = max(0.0, float(body.get("advancePaid") or 0))
     tax_amount = max(0.0, float(body.get("taxAmount") or 0))
+    payment_method = str(body.get("paymentMethod") or "").strip().lower()
+    online = payment_method == "online"
+    advance = 0.0 if online else max(0.0, float(body.get("advancePaid") or 0))
     status = str(body.get("status") or "confirmed")
     source = str(body.get("source") or "walk_in")
 
@@ -282,7 +322,14 @@ def create_hotel_reservation(db: Session, property: HotelProperty, body: Mapping
     if discount > subtotal:
         raise HotelValidationError("Discount cannot exceed subtotal")
     total = round(subtotal - discount + tax_amount, 2)
-    if advance > total + 0.009:
+    pending_online_paise: int | None = None
+    if online:
+        pending_online_paise = online_advance_paise_from_body(grand_total_inr=total, body=body)
+        if pending_online_paise <= 0:
+            raise HotelValidationError("Online payment requires a positive advance amount")
+        if pending_online_paise > int(round(total * 100)):
+            raise HotelValidationError("Advance exceeds reservation total")
+    elif advance > total + 0.009:
         raise HotelValidationError("Advance paid cannot exceed total amount")
 
     reservation = HotelReservation(
@@ -300,6 +347,7 @@ def create_hotel_reservation(db: Session, property: HotelProperty, body: Mapping
         tax_amount=str(tax_amount),
         total_amount=str(total),
         advance_paid=str(advance),
+        pending_online_advance_paise=pending_online_paise,
         payment_reference=body.get("paymentReference"),
         payment_notes=body.get("paymentNotes"),
     )
@@ -342,7 +390,6 @@ def create_hotel_reservation(db: Session, property: HotelProperty, body: Mapping
 
     db.flush()
 
-    payment_method = body.get("paymentMethod")
     if advance > 0 and payment_method in ("cash", "card", "upi"):
         leader = allocation_rows[0]
         db.add(

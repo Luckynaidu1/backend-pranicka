@@ -35,6 +35,10 @@ def _cookie_options(settings: Settings) -> dict:
     }
 
 
+def set_refresh_cookie(response: Response, settings: Settings, token: str) -> None:
+    response.set_cookie(refresh_cookie_name(), token, **_cookie_options(settings))
+
+
 @router.post("/register", response_model=AuthResponse, status_code=status.HTTP_201_CREATED)
 def register(
     body: RegisterRequest,
@@ -55,7 +59,7 @@ def register(
         organizationName=body.organizationName,
     )
     data = login_user(db, settings, login, request)
-    response.set_cookie(refresh_cookie_name(), data.pop("refreshToken"), **_cookie_options(settings))
+    set_refresh_cookie(response, settings, data.pop("refreshToken"))
     return AuthResponse(**data)
 
 
@@ -71,7 +75,7 @@ def login(
         data = login_user(db, settings, body, request)
     except AuthAmbiguousLoginError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
-    response.set_cookie(refresh_cookie_name(), data.pop("refreshToken"), **_cookie_options(settings))
+    set_refresh_cookie(response, settings, data.pop("refreshToken"))
     return AuthResponse(**data)
 
 
@@ -87,7 +91,7 @@ def refresh(
     if not raw:
         raise HTTPException(status_code=401, detail="Missing refresh cookie")
     rotated = rotate_refresh_token(db, settings, raw, request, body.product)
-    response.set_cookie(refresh_cookie_name(), rotated.pop("refreshToken"), **_cookie_options(settings))
+    set_refresh_cookie(response, settings, rotated.pop("refreshToken"))
     return {"accessToken": rotated["accessToken"], "expiresIn": settings.JWT_ACCESS_TTL_SECONDS}
 
 
