@@ -134,6 +134,7 @@ from app.domains.hotel.schemas import (
     HousekeepingCompleteBody,
     MaintenanceBody,
     MultiReservationBody,
+    ReservationCancelRoomsBody,
     PaymentBody,
     PropertyBody,
     PmsInventoryItemCreateBody,
@@ -1605,11 +1606,12 @@ def reservation_create(
     body: MultiReservationBody,
     db: Session = Depends(get_db),
     auth: AuthContext = Depends(require_hotel_auth),
+    settings: Settings = Depends(get_settings),
 ) -> dict:
     forbid_viewer_mutations(auth)
     prop = _property_or_404(db, auth, property_id)
     try:
-        return res_svc.create_hotel_reservation(db, prop, body.model_dump())
+        return res_svc.create_hotel_reservation(db, prop, body.model_dump(), settings=settings)
     except Exception as exc:
         _handle(exc)
     raise AssertionError("unreachable")
@@ -1627,6 +1629,39 @@ def reservation_get(
     if not row:
         raise HTTPException(status_code=404, detail="Reservation not found")
     return row
+
+
+@router.post("/properties/{property_id}/reservations/{reservation_id}/cancel-rooms/quote")
+def reservation_cancel_rooms_quote(
+    property_id: str,
+    reservation_id: str,
+    body: ReservationCancelRoomsBody,
+    db: Session = Depends(get_db),
+    auth: AuthContext = Depends(require_hotel_auth),
+) -> dict:
+    prop = _property_or_404(db, auth, property_id)
+    try:
+        return res_svc.quote_cancel_reservation_rooms(db, prop, reservation_id, body.bookingIds)
+    except Exception as exc:
+        _handle(exc)
+    raise AssertionError("unreachable")
+
+
+@router.post("/properties/{property_id}/reservations/{reservation_id}/cancel-rooms")
+def reservation_cancel_rooms(
+    property_id: str,
+    reservation_id: str,
+    body: ReservationCancelRoomsBody,
+    db: Session = Depends(get_db),
+    auth: AuthContext = Depends(require_hotel_auth),
+) -> dict:
+    forbid_viewer_mutations(auth)
+    prop = _property_or_404(db, auth, property_id)
+    try:
+        return res_svc.cancel_reservation_rooms(db, prop, reservation_id, body.model_dump())
+    except Exception as exc:
+        _handle(exc)
+    raise AssertionError("unreachable")
 
 
 def _background_notify_check_in(property_db_id: uuid.UUID, booking_external_id: str) -> None:

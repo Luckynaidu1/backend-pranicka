@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import logging
 import uuid
-from datetime import date, datetime
+from datetime import date, datetime, time
 from decimal import Decimal
 from typing import Literal
 from zoneinfo import ZoneInfo
@@ -103,6 +103,7 @@ def _format_amount_display(raw: str | Decimal) -> str:
 
 def _format_owner_whatsapp_block(
     *,
+    title: str,
     event_at: datetime,
     room_number: str,
     amount: str | Decimal,
@@ -117,13 +118,14 @@ def _format_owner_whatsapp_block(
     phone_display = normalize_whatsapp_recipient(phone) or phone.strip()
     persons_s = f"-{max(guests_count, 0):02d}"
     return (
+        f"{title}\n"
         f"Date:{date_s}\n"
         f"Time:{time_s}\n"
         f"Room:{room_number}\n"
         f"Amount:{_format_amount_display(amount)}\n"
         f"Name:{guest_name}\n"
         f"Number:{phone_display}\n"
-        f"Number o persons:{persons_s}"
+        f"Number of persons:{persons_s}"
     )
 
 
@@ -135,25 +137,31 @@ def _format_stay_message(
     phone: str,
     guests_count: int,
     amount: str | Decimal,
+    check_in: date,
     check_out: date,
     previous_check_out: date | None = None,
     event_at: datetime | None = None,
 ) -> str:
     when = event_at or datetime.now(IST)
-    block = _format_owner_whatsapp_block(
-        event_at=when,
+    common = dict(
         room_number=room_number,
         amount=amount,
         guest_name=guest_name,
         phone=phone,
         guests_count=guests_count,
     )
-    if event == "stay_extended":
+    if event == "check_in":
+        body = _format_owner_whatsapp_block(title="Check in ✓", event_at=when, **common)
+    elif event == "check_out":
+        body = _format_owner_whatsapp_block(title="Check out", event_at=when, **common)
+    else:
+        block_at = datetime.combine(check_out, time(11, 0), tzinfo=IST)
+        body = _format_owner_whatsapp_block(title="Stay update", event_at=block_at, **common)
         prev = previous_check_out or check_out
         prev_s = prev.strftime("%d/%m/%Y")
         new_s = check_out.strftime("%d/%m/%Y")
-        return f"Stay extended (checkout {prev_s} → {new_s})\n{block}"
-    return block
+        return f"Stay extended (checkout {prev_s} → {new_s})\n{body}"
+    return body
 
 
 def notify_booking_stay_event(
@@ -189,6 +197,7 @@ def notify_booking_stay_event(
         phone=guest.phone or "",
         guests_count=booking.guests_count,
         amount=booking.total_amount,
+        check_in=booking.check_in,
         check_out=booking.check_out,
         previous_check_out=previous_check_out,
     )

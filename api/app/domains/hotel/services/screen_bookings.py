@@ -96,7 +96,29 @@ def build_reception_bookings_screen_body(meta: dict, snapshot: dict) -> dict:
     guests_by_id = {g["id"]: g for g in snapshot["guests"]}
     rooms_by_id = {r["id"]: r for r in snapshot["rooms"]}
 
-    guests = [_map_bookings_screen_guest(guests_by_id[gid]) for gid in sorted(guest_ids) if gid in guests_by_id]
+    hotel_id = snapshot["property"]["id"]
+    guests: list[dict] = []
+    for gid in sorted(guest_ids):
+        if gid in guests_by_id:
+            guests.append(_map_bookings_screen_guest(guests_by_id[gid]))
+            continue
+        name = ""
+        for b in bookings:
+            if b.get("guestId") == gid:
+                name = str(b.get("guestName") or "").strip()
+                break
+        if name:
+            guests.append(
+                {
+                    "id": gid,
+                    "hotelId": hotel_id,
+                    "fullName": name,
+                    "phone": "",
+                    "email": "",
+                    "idProofType": "",
+                    "idProofNumber": "",
+                }
+            )
     rooms = [_map_bookings_screen_room(rooms_by_id[rid]) for rid in sorted(room_ids) if rid in rooms_by_id]
     payments = [p for p in snapshot.get("payments", []) if p.get("bookingId") in booking_ids]
 

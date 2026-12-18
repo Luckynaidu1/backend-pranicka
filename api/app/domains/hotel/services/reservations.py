@@ -19,7 +19,10 @@ from app.db.models.hotel import (
 )
 from app.domains.hotel.services.errors import HotelConflictError, HotelNotFoundError, HotelValidationError
 from app.domains.hotel.services.id_proof import validate_guest_id_proof_document
+from app.core.config import Settings
 from app.domains.hotel.services.reservation_advance import online_advance_paise_from_body
+from app.domains.hotel.services.reservation_bills import try_send_reservation_confirmation_whatsapp
+from app.domains.hotel.services.reservation_whatsapp import embed_bill_whatsapp_in_notes
 from app.domains.hotel.services.operations import (
     ACTIVE_BOOKING,
     BOOKABLE_ROOM,
@@ -33,13 +36,15 @@ from app.domains.hotel.services.operations import (
     _map_guest,
 )
 
-# Applied when property has no dedicated tax configuration (matches single-room booking surcharge logic).
-_EXTRA_GUEST_RATE = 0.05
+
+def _reservation_room_selectable(status: str) -> bool:
+    """Physical statuses allowed in the advance reservation room picker."""
+    return status in BOOKABLE_ROOM or status in ("reserved", "cleaning")
 
 
 def _line_subtotal(room: HotelRoom, nights: int, guests_count: int) -> float:
-    mult = 1.0 + _EXTRA_GUEST_RATE if guests_count > 1 else 1.0
-    return round(_money(room.base_price) * nights * mult, 2)
+    del guests_count  # guest count is capped per category but does not change room rent
+    return round(_money(room.base_price) * nights, 2)
 
 
 def _room_has_overlap(
@@ -118,12 +123,12 @@ def list_room_availability(
                 continue
 
         overlap = _room_has_overlap(db, property.id, room.id, check_in_date, check_out_date)
-        physical_ok = room.status in BOOKABLE_ROOM or room.status == "reserved"
+        physical_ok = _reservation_room_selectable(room.status)
         available = physical_ok and not overlap
         status_reason = None
         if overlap:
             status_reason = "booked"
-        elif room.status not in BOOKABLE_ROOM and room.status != "reserved":
+        elif not physical_ok:
             status_reason = room.status
 
         rows.append(
@@ -256,7 +261,13 @@ def quote_reservation_pricing(db: Session, property: HotelProperty, body: Mappin
     }
 
 
-def create_hotel_reservation(db: Session, property: HotelProperty, body: Mapping[str, Any]) -> dict:
+def create_hotel_reservation(
+    db: Session,
+    property: HotelProperty,
+    body: Mapping[str, Any],
+    *,
+    settings: Settings | None = None,
+) -> dict:
     check_in = str(body["checkIn"])[:10]
     check_out = str(body["checkOut"])[:10]
     if check_out <= check_in:
@@ -312,7 +323,7 @@ def create_hotel_reservation(db: Session, property: HotelProperty, body: Mapping
             )
         if _room_has_overlap(db, property.id, room.id, check_in_date, check_out_date):
             raise HotelConflictError(f"Room {room.number} is no longer available for these dates")
-        if room.status not in BOOKABLE_ROOM and room.status != "reserved":
+        if not _reservation_room_selectable(room.status):
             raise HotelConflictError(f"Room {room.number} is not bookable (status: {room.status})")
         line_total = _line_subtotal(room, nights, guests_count)
         subtotal += line_total
@@ -349,7 +360,10 @@ def create_hotel_reservation(db: Session, property: HotelProperty, body: Mapping
         advance_paid=str(advance),
         pending_online_advance_paise=pending_online_paise,
         payment_reference=body.get("paymentReference"),
-        payment_notes=body.get("paymentNotes"),
+        payment_notes=embed_bill_whatsapp_in_notes(
+            body.get("paymentNotes"),
+            str(body.get("billWhatsappPhone") or primary_guest_body.get("phone") or "").strip(),
+        ),
     )
     db.add(reservation)
     db.flush()
@@ -406,4 +420,197 @@ def create_hotel_reservation(db: Session, property: HotelProperty, body: Mapping
 
     db.commit()
     db.refresh(reservation)
-    return _map_reservation(db, property, reservation, allocation_rows)
+    dto = _map_reservation(db, property, reservation, allocation_rows)
+    if settings is not None:
+        bill_wa = str(
+            body.get("billWhatsappPhone") or primary_guest_body.get("phone") or ""
+        ).strip()
+        dto["guestBillWhatsapp"] = try_send_reservation_confirmation_whatsapp(
+            settings,
+            db,
+            property,
+            reservation,
+            allocation_rows,
+            whatsapp_phone=bill_wa or None,
+        )
+    return dto
+
+
+def _resolve_reservation(db: Session, property_id: uuid.UUID, external_id: str) -> HotelReservation | None:
+    return db.scalars(
+        select(HotelReservation).where(
+            and_(HotelReservation.property_id == property_id, HotelReservation.external_id == external_id)
+        )
+    ).first()
+
+
+def _allocations_for_reservation(db: Session, reservation_id: uuid.UUID) -> list[HotelBooking]:
+    return list(
+        db.scalars(
+            select(HotelBooking)
+            .where(HotelBooking.reservation_id == reservation_id)
+            .order_by(HotelBooking.external_id)
+        )
+    )
+
+
+def _repriced_reservation_totals(
+    reservation: HotelReservation,
+    *,
+    removed_subtotal: float,
+) -> tuple[float, float, float, float]:
+    old_sub = float(_money(reservation.subtotal_amount))
+    old_disc = float(_money(reservation.discount_amount))
+    old_tax = float(_money(reservation.tax_amount))
+    new_sub = round(max(0.0, old_sub - removed_subtotal), 2)
+    if old_sub > 0 and new_sub < old_sub:
+        ratio = new_sub / old_sub
+        new_disc = round(old_disc * ratio, 2)
+        new_tax = round(old_tax * ratio, 2)
+    else:
+        new_disc = 0.0 if new_sub <= 0 else old_disc
+        new_tax = 0.0 if new_sub <= 0 else old_tax
+    new_total = round(max(0.0, new_sub - new_disc + new_tax), 2)
+    return new_sub, new_disc, new_tax, new_total
+
+
+def quote_cancel_reservation_rooms(
+    db: Session,
+    property: HotelProperty,
+    reservation_external: str,
+    booking_ids: list[str],
+) -> dict[str, Any]:
+    reservation = _resolve_reservation(db, property.id, reservation_external)
+    if not reservation:
+        raise HotelNotFoundError("Reservation not found")
+    if reservation.status == "cancelled":
+        raise HotelConflictError("Reservation is already cancelled")
+
+    cancel_set = {str(x).strip() for x in booking_ids if str(x).strip()}
+    if not cancel_set:
+        raise HotelValidationError("Select at least one room to cancel")
+
+    allocations = _allocations_for_reservation(db, reservation.id)
+    active = [b for b in allocations if b.status not in ("cancelled", "checked_out")]
+    cancel_rows = [b for b in active if b.external_id in cancel_set]
+    if len(cancel_rows) != len(cancel_set):
+        raise HotelValidationError("One or more room bookings were not found on this reservation")
+    if any(b.status == "checked_in" for b in cancel_rows):
+        raise HotelConflictError("Cannot cancel rooms that are already checked in")
+    if len(cancel_rows) >= len(active):
+        full_cancel = True
+    else:
+        full_cancel = False
+
+    removed_subtotal = sum(_money(b.total_amount) for b in cancel_rows)
+    advance = float(_money(reservation.advance_paid))
+    old_total = float(_money(reservation.total_amount))
+    new_sub, new_disc, new_tax, new_total = _repriced_reservation_totals(
+        reservation, removed_subtotal=removed_subtotal
+    )
+    excess_advance = round(max(0.0, advance - new_total), 2)
+    balance_due = round(max(0.0, new_total - advance), 2)
+    # After cancel, advance on the reservation is capped at the new total (excess refunded or retained).
+    advance_after_settlement = round(new_total if excess_advance > 0 else advance, 2)
+    balance_after_settlement = round(max(0.0, new_total - advance_after_settlement), 2)
+
+    remaining = [b for b in active if b.external_id not in cancel_set]
+
+    return {
+        "reservationId": reservation.external_id,
+        "cancelBookingIds": [b.external_id for b in cancel_rows],
+        "remainingRoomCount": len(remaining),
+        "cancellingAllRooms": full_cancel,
+        "previousTotal": old_total,
+        "newSubtotalAmount": new_sub,
+        "newDiscountAmount": new_disc,
+        "newTaxAmount": new_tax,
+        "newTotalAmount": new_total,
+        "advancePaid": advance,
+        "excessAdvance": excess_advance,
+        "balanceDue": balance_due,
+        "advancePaidAfterSettlement": advance_after_settlement,
+        "balanceDueAfterSettlement": balance_after_settlement,
+        "fullyPaidAfterSettlement": balance_after_settlement <= 0.009 and not full_cancel,
+        "refundExcessAdvance": None,
+    }
+
+
+def cancel_reservation_rooms(
+    db: Session,
+    property: HotelProperty,
+    reservation_external: str,
+    body: Mapping[str, Any],
+) -> dict[str, Any]:
+    reservation = _resolve_reservation(db, property.id, reservation_external)
+    if not reservation:
+        raise HotelNotFoundError("Reservation not found")
+    if reservation.status == "cancelled":
+        raise HotelConflictError("Reservation is already cancelled")
+
+    booking_ids = [str(x).strip() for x in (body.get("bookingIds") or []) if str(x).strip()]
+    refund_excess = bool(body.get("refundExcessAdvance"))
+    staff_note = str(body.get("note") or "").strip()
+
+    quote = quote_cancel_reservation_rooms(db, property, reservation_external, booking_ids)
+    excess = float(quote["excessAdvance"])
+    advance = float(quote["advancePaid"])
+    new_total = float(quote["newTotalAmount"])
+
+    today = date.today()
+    cancel_set = set(quote["cancelBookingIds"])
+
+    db.execute(text("SELECT pg_advisory_xact_lock(hashtext(:pid))"), {"pid": f"res:{property.id}"})
+
+    allocations = _allocations_for_reservation(db, reservation.id)
+    for booking in allocations:
+        if booking.external_id not in cancel_set:
+            continue
+        if booking.status == "checked_in":
+            raise HotelConflictError("Cannot cancel checked-in room")
+        booking.status = "cancelled"
+        room = db.get(HotelRoom, booking.room_id)
+        if room and room.status in ("occupied", "reserved"):
+            room.status = "available"
+            room.updated_at = datetime.now(timezone.utc)
+
+    reservation.subtotal_amount = str(quote["newSubtotalAmount"])
+    reservation.discount_amount = str(quote["newDiscountAmount"])
+    reservation.tax_amount = str(quote["newTaxAmount"])
+    reservation.total_amount = str(new_total)
+
+    note_lines: list[str] = []
+    if excess > 0:
+        capped_advance = str(round(new_total, 2))
+        if refund_excess:
+            reservation.advance_paid = capped_advance
+            note_lines.append(f"Refunded excess advance ₹{excess:.2f} to guest after room cancellation.")
+        else:
+            reservation.advance_paid = capped_advance
+            note_lines.append(
+                f"Excess advance ₹{excess:.2f} retained by hotel (not refunded). "
+                f"Remaining stay recorded as fully paid (₹{new_total:.2f})."
+            )
+    if staff_note:
+        note_lines.append(staff_note)
+    if note_lines:
+        existing = (reservation.payment_notes or "").strip()
+        reservation.payment_notes = "\n".join(note_lines + ([existing] if existing else []))
+
+    if quote["cancellingAllRooms"]:
+        reservation.status = "cancelled"
+    elif reservation.status not in ("cancelled", "checked_out"):
+        reservation.status = "confirmed"
+
+    reservation.updated_at = datetime.now(timezone.utc)
+    db.commit()
+
+    dto = _map_reservation(db, property, reservation, _allocations_for_reservation(db, reservation.id))
+    dto["cancelSummary"] = {
+        **quote,
+        "refundExcessAdvance": refund_excess,
+        "advancePaidAfter": _money(reservation.advance_paid),
+        "refundedAmount": excess if refund_excess and excess > 0 else 0,
+        "retainedExcess": excess if not refund_excess and excess > 0 else 0,
+    }
+    return dto

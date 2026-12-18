@@ -433,3 +433,16 @@ class MultiReservationBody(BaseModel):
     paymentMethod: Optional[str] = None
     paymentReference: Optional[str] = None
     paymentNotes: Optional[str] = None
+    billWhatsappPhone: Optional[str] = Field(
+        default=None,
+        max_length=32,
+        description="Guest WhatsApp for confirmation bill (falls back to primaryGuest.phone).",
+    )
+
+
+class ReservationCancelRoomsBody(BaseModel):
+    """Cancel one or more room lines on a multi-room reservation."""
+
+    bookingIds: list[str] = Field(min_length=1)
+    refundExcessAdvance: bool = False
+    note: Optional[str] = None
