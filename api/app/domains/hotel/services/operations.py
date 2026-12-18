@@ -992,7 +992,12 @@ def check_out_hotel_booking(
     booking = _resolve_booking(db, property.id, booking_external_id, for_update=True)
     if not booking:
         return False
-    if booking.status != "checked_in":
+    if booking.status in ("confirmed", "pending"):
+        # Front desk may release a room that was never formally checked in.
+        booking.status = "checked_in"
+        if getattr(booking, "checked_in_at", None) is None:
+            booking.checked_in_at = datetime.now(timezone.utc)
+    elif booking.status != "checked_in":
         raise HotelConflictError(f"Cannot check out booking with status {booking.status}")
     booking.status = "checked_out"
     for position, (content_type, content) in enumerate(photos or [], start=1):

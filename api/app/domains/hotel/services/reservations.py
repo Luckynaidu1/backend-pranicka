@@ -25,7 +25,6 @@ from app.domains.hotel.services.reservation_bills import try_send_reservation_co
 from app.domains.hotel.services.reservation_whatsapp import embed_bill_whatsapp_in_notes
 from app.domains.hotel.services.operations import (
     ACTIVE_BOOKING,
-    BOOKABLE_ROOM,
     _iso_date,
     _money,
     _nights,
@@ -37,9 +36,12 @@ from app.domains.hotel.services.operations import (
 )
 
 
+RESERVATION_BLOCKED_STATUSES = ("maintenance",)
+
+
 def _reservation_room_selectable(status: str) -> bool:
-    """Physical statuses allowed in the advance reservation room picker."""
-    return status in BOOKABLE_ROOM or status in ("reserved", "cleaning")
+    """Advance booking relies on date overlap; only maintenance is a hard block."""
+    return status not in RESERVATION_BLOCKED_STATUSES
 
 
 def _line_subtotal(room: HotelRoom, nights: int, guests_count: int) -> float:
@@ -66,6 +68,41 @@ def _room_has_overlap(
         )
     ).first()
     return hit is not None
+
+
+def _overlapping_bookings_by_room(
+    db: Session,
+    property_id: uuid.UUID,
+    check_in: date,
+    check_out: date,
+) -> dict[uuid.UUID, list[dict[str, Any]]]:
+    """Active bookings that intersect [check_in, check_out), grouped by room."""
+    hits = db.execute(
+        select(HotelBooking, HotelGuest)
+        .join(HotelGuest, HotelGuest.id == HotelBooking.guest_id)
+        .where(
+            and_(
+                HotelBooking.property_id == property_id,
+                HotelBooking.status.in_(ACTIVE_BOOKING),
+                HotelBooking.check_in < check_out,
+                HotelBooking.check_out > check_in,
+            )
+        )
+        .order_by(HotelBooking.check_in)
+    ).all()
+    by_room: dict[uuid.UUID, list[dict[str, Any]]] = {}
+    for booking, guest in hits:
+        by_room.setdefault(booking.room_id, []).append(
+            {
+                "bookingId": booking.external_id,
+                "guestName": (guest.full_name or "").strip(),
+                "guestPhone": (guest.phone or "").strip(),
+                "checkIn": _iso_date(booking.check_in),
+                "checkOut": _iso_date(booking.check_out),
+                "status": booking.status,
+            }
+        )
+    return by_room
 
 
 def _guest_from_body(
@@ -106,7 +143,7 @@ def list_room_availability(
         c.id: c
         for c in db.scalars(select(HotelRoomCategory).where(HotelRoomCategory.property_id == property.id)).all()
     }
-    cat_by_ext = {c.external_id: c for c in categories.values()}
+    overlaps_by_room = _overlapping_bookings_by_room(db, property.id, check_in_date, check_out_date)
 
     rows: list[dict] = []
     for room in rooms:
@@ -122,13 +159,14 @@ def list_room_availability(
             if needle not in label and needle not in cat_name:
                 continue
 
-        overlap = _room_has_overlap(db, property.id, room.id, check_in_date, check_out_date)
-        physical_ok = _reservation_room_selectable(room.status)
-        available = physical_ok and not overlap
+        conflicts = overlaps_by_room.get(room.id, [])
+        overlap = bool(conflicts)
+        maintenance = room.status in RESERVATION_BLOCKED_STATUSES
+        available = not overlap and not maintenance
         status_reason = None
         if overlap:
             status_reason = "booked"
-        elif not physical_ok:
+        elif maintenance:
             status_reason = room.status
 
         rows.append(
@@ -147,6 +185,7 @@ def list_room_availability(
                 "roomStatus": room.status,
                 "available": available,
                 "unavailableReason": status_reason,
+                "bookingConflicts": conflicts if conflicts else None,
             }
         )
     return {
