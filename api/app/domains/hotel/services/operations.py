@@ -2,7 +2,8 @@
 from __future__ import annotations
 
 import uuid
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, time, timedelta, timezone
+from zoneinfo import ZoneInfo
 from typing import Any, Mapping, Optional
 
 from sqlalchemy import String, and_, cast, delete, func, select, text
@@ -59,6 +60,26 @@ def _iso_date(v: Any) -> str:
 
 def _iso_dt(v: Optional[datetime]) -> Optional[str]:
     return v.isoformat() if v else None
+
+
+_HOTEL_TZ = ZoneInfo("Asia/Kolkata")
+
+
+def _booking_checked_in_at_iso(b: HotelBooking) -> Optional[str]:
+    checked = getattr(b, "checked_in_at", None)
+    return checked.isoformat() if isinstance(checked, datetime) else None
+
+
+def _booking_booked_at_iso(b: HotelBooking, res_row: Optional[HotelReservation]) -> str:
+    checked_iso = _booking_checked_in_at_iso(b)
+    if checked_iso:
+        return checked_iso
+    if res_row is not None and isinstance(res_row.created_at, datetime):
+        return res_row.created_at.isoformat()
+    if isinstance(b.created_at, datetime):
+        return b.created_at.isoformat()
+    day = b.created_at if isinstance(b.created_at, date) else date.today()
+    return datetime.combine(day, time(hour=12), tzinfo=_HOTEL_TZ).isoformat()
 
 
 def new_external_id(prefix: str) -> str:
@@ -196,6 +217,40 @@ def _load_maps(db: Session, property_uuid: uuid.UUID):
     )
 
 
+def _booking_guest_ref(b, guest_by_uuid):
+    row = guest_by_uuid.get(b.guest_id)
+    if row:
+        return row.external_id, row.full_name or ""
+    return str(b.guest_id), ""
+
+
+def _booking_snapshot_dto(b, hotel_id, guest_by_uuid, room_by_uuid, reservation_by_uuid):
+    res_row = reservation_by_uuid.get(b.reservation_id) if b.reservation_id else None
+    guest_id, guest_name = _booking_guest_ref(b, guest_by_uuid)
+    return {
+        "id": b.external_id,
+        "hotelId": hotel_id,
+        "guestId": guest_id,
+        "guestName": guest_name,
+        "roomId": room_by_uuid.get(b.room_id).external_id if room_by_uuid.get(b.room_id) else str(b.room_id),  # type: ignore[union-attr]
+        "checkIn": _iso_date(b.check_in),
+        "checkOut": _iso_date(b.check_out),
+        "guestsCount": b.guests_count,
+        "status": b.status,
+        "advancePaid": _money(b.advance_paid),
+        "totalAmount": _money(b.total_amount),
+        "createdAt": _iso_date(b.created_at),
+        "bookedAt": _booking_booked_at_iso(b, res_row),
+        "checkedInAt": _booking_checked_in_at_iso(b),
+        "specialRequests": b.special_requests,
+        "purposeOfVisit": b.purpose_of_visit,
+        "reservationId": res_row.external_id if res_row else None,
+        "reservationTotalAmount": _money(res_row.total_amount) if res_row else None,
+        "reservationAdvancePaid": _money(res_row.advance_paid) if res_row else None,
+        "companionIdProofs": companion_proofs_for_client(b.companion_id_proofs),
+    }
+
+
 def get_hotel_operations_snapshot(db: Session, property: HotelProperty) -> dict:
     hotel_id = property.external_id
     (
@@ -266,26 +321,7 @@ def get_hotel_operations_snapshot(db: Session, property: HotelProperty) -> dict:
             for g in guests
         ],
         "bookings": [
-            {
-                "id": b.external_id,
-                "hotelId": hotel_id,
-                "guestId": guest_by_uuid.get(b.guest_id).external_id if guest_by_uuid.get(b.guest_id) else str(b.guest_id),  # type: ignore[union-attr]
-                "roomId": room_by_uuid.get(b.room_id).external_id if room_by_uuid.get(b.room_id) else str(b.room_id),  # type: ignore[union-attr]
-                "checkIn": _iso_date(b.check_in),
-                "checkOut": _iso_date(b.check_out),
-                "guestsCount": b.guests_count,
-                "status": b.status,
-                "advancePaid": _money(b.advance_paid),
-                "totalAmount": _money(b.total_amount),
-                "createdAt": _iso_date(b.created_at),
-                "specialRequests": b.special_requests,
-                "purposeOfVisit": b.purpose_of_visit,
-                "reservationId": reservation_by_uuid.get(b.reservation_id).external_id
-                if b.reservation_id and reservation_by_uuid.get(b.reservation_id)
-                else None,
-                "companionIdProofs": companion_proofs_for_client(b.companion_id_proofs),
-            }
-            for b in bookings
+            _booking_snapshot_dto(b, hotel_id, guest_by_uuid, room_by_uuid, reservation_by_uuid) for b in bookings
         ],
         "payments": [
             {
@@ -619,7 +655,7 @@ def create_hotel_booking(db: Session, property: HotelProperty, body: Mapping[str
     nights = _nights(str(body["checkIn"]), str(body["checkOut"]))
     total = body.get("totalAmount")
     if total is None:
-        total = round(_money(room.base_price) * nights * (1.05 if int(body.get("guestsCount", 1)) > 1 else 1))
+        total = round(_money(room.base_price) * nights)
     today = date.today()
 
     overlap = db.scalars(
@@ -924,8 +960,7 @@ def extend_hotel_booking(
 
     extra_nights_count = (new_out_date - current_out).days
     if extra_nights_count > 0:
-        multiplier = 1.05 if booking.guests_count > 1 else 1
-        add_amount = round(_money(room.base_price) * extra_nights_count * multiplier)
+        add_amount = round(_money(room.base_price) * extra_nights_count)
         booking.total_amount = str(_money(booking.total_amount) + add_amount)
 
     booking.check_out = new_out_date
@@ -941,6 +976,8 @@ def check_in_hotel_booking(db: Session, property: HotelProperty, booking_externa
     if booking.status not in ("confirmed", "pending"):
         raise HotelConflictError(f"Cannot check in booking with status {booking.status}")
     booking.status = "checked_in"
+    if getattr(booking, "checked_in_at", None) is None:
+        booking.checked_in_at = datetime.now(timezone.utc)
     room = db.get(HotelRoom, booking.room_id)
     if room:
         room.status = "occupied"
@@ -1013,12 +1050,26 @@ def create_hotel_payment(db: Session, property: HotelProperty, body: Mapping[str
         raise HotelNotFoundError("Booking not found")
     paid_at = body.get("paidAt") or date.today().isoformat()
     amount = float(body["amount"])
-    total = _money(booking.total_amount)
-    paid = _money(booking.advance_paid)
-    if total > 0 and paid + amount > total + 0.009:
-        raise HotelValidationError(
-            f"Payment of {amount} exceeds remaining balance ({max(0, total - paid)})"
-        )
+    if booking.reservation_id:
+        res_row = db.get(HotelReservation, booking.reservation_id)
+        if res_row:
+            group = db.scalars(
+                select(HotelBooking).where(HotelBooking.reservation_id == res_row.id)
+            ).all()
+            total = _money(res_row.total_amount)
+            paid = _money(res_row.advance_paid) + sum(_money(b.advance_paid) for b in group)
+            remaining = max(0.0, total - paid)
+            if amount > remaining + 0.009:
+                raise HotelValidationError(
+                    f"Payment of {amount} exceeds reservation balance ({remaining})"
+                )
+    else:
+        total = _money(booking.total_amount)
+        paid = _money(booking.advance_paid)
+        if total > 0 and paid + amount > total + 0.009:
+            raise HotelValidationError(
+                f"Payment of {amount} exceeds remaining balance ({max(0, total - paid)})"
+            )
     payment = HotelPayment(
         property_id=property.id,
         external_id=new_external_id("p"),

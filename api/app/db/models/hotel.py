@@ -178,6 +178,7 @@ class HotelBooking(Base):
     purpose_of_visit: Mapped[Optional[str]] = mapped_column(String(160))
     companion_id_proofs: Mapped[Optional[str]] = mapped_column(Text)
     created_at: Mapped[date] = mapped_column(Date, nullable=False)
+    checked_in_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
 
 
 class HotelCheckoutPhoto(Base):

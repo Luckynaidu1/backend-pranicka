@@ -127,6 +127,29 @@ def send_whatsapp_text(
     return {"sent": True, "messageId": msg_id, "mode": "cloud_api"}
 
 
+def classify_whatsapp_send_failure(exc: BaseException, settings: Settings | None = None) -> str:
+    from app.domains.hotel.services.errors import HotelValidationError
+
+    if isinstance(exc, HotelValidationError):
+        return "invalid_phone"
+    msg = str(exc).lower()
+    if "invalid whatsapp" in msg or "valid whatsapp" in msg:
+        return "invalid_phone"
+    provider = ((getattr(settings, "WHATSAPP_PROVIDER", None) if settings else None) or "none").lower()
+    if provider in ("none", "") or "not configured" in msg:
+        return "whatsapp_not_configured"
+    if provider == "baileys" and (
+        "not connected" in msg
+        or "scan" in msg
+        or "qr" in msg
+        or "relink" in msg
+        or "baileys" in msg
+        or "session" in msg
+    ):
+        return "branch_not_linked"
+    return "send_failed"
+
+
 def send_whatsapp_image(settings: Settings, to: str, image: bytes, *, property_id: str) -> dict[str, Any]:
     recipient = normalize_whatsapp_recipient(to)
     if not recipient:
@@ -134,10 +157,14 @@ def send_whatsapp_image(settings: Settings, to: str, image: bytes, *, property_i
     if len(image) > 5_000_000:
         raise ValueError("The bill image exceeds WhatsApp's 5 MB limit.")
 
-    if settings.WHATSAPP_PROVIDER == "baileys":
+    if settings.WHATSAPP_DEV_MOCK:
+        return {"sent": True, "messageId": "dev-mock", "mode": "mock"}
+
+    provider = (settings.WHATSAPP_PROVIDER or "none").lower()
+    if provider == "baileys":
         result = send_baileys_image(settings, property_id, to, image)
         return {"sent": True, "messageId": result["messageId"], "mode": "baileys"}
-    if settings.WHATSAPP_PROVIDER != "cloud":
+    if provider != "cloud":
         raise ValueError("WhatsApp is not configured for this hotel.")
     token, phone_number_id = settings.WHATSAPP_ACCESS_TOKEN.strip(), settings.WHATSAPP_PHONE_NUMBER_ID.strip()
     if not token or not phone_number_id:

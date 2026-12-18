@@ -38,8 +38,7 @@ def quote_invite_stay_total_inr(
     _prop, room = located
     ci, co = _stay_dates_for_quote(invite, check_in=check_in, check_out=check_out)
     nights = ops._nights(ci, co)
-    multiplier = 1.05 if int(guests_count) > 1 else 1.0
-    total_inr = round(ops._money(room.base_price) * nights * multiplier, 2)
+    total_inr = round(ops._money(room.base_price) * nights, 2)
     return total_inr, room, nights
 
 

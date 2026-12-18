@@ -6,11 +6,13 @@ from datetime import datetime, timezone
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app.core.config import get_settings
 from app.db.models.hotel import HotelBooking, HotelPayment, HotelProperty, HotelReservation
 from app.db.models.payments import PaymentTransaction
 from app.domains.hotel.services import operations as ops
 from app.domains.hotel.services.food_db import mark_checkout_payment_verified
 from app.domains.hotel.services.guest_invite_db import get_invite
+from app.domains.hotel.services.reservation_bills import try_send_reservation_confirmation_whatsapp
 
 
 def _gateway_payment_id(txn: PaymentTransaction) -> str:
@@ -81,6 +83,14 @@ def fulfill_payment_if_needed(db: Session, txn: PaymentTransaction) -> None:
         txn.fulfilled_at = datetime.now(timezone.utc)
         db.commit()
         db.refresh(txn)
+        allocations = list(
+            db.scalars(
+                select(HotelBooking)
+                .where(HotelBooking.reservation_id == reservation.id)
+                .order_by(HotelBooking.external_id)
+            )
+        )
+        try_send_reservation_confirmation_whatsapp(get_settings(), db, prop, reservation, allocations)
         return
 
     if txn.order_type == "guest_invite_booking":

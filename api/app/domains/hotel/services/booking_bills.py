@@ -150,12 +150,12 @@ def booking_bill(db: Session, prop: HotelProperty, booking: HotelBooking) -> dic
     }
 
 
-def send_booking_bill_whatsapp(settings: Settings, property_id: str, bill: dict, *, to: str | None = None) -> dict:
-    phone = (to if to is not None else bill["guestPhone"]).strip()
-    international = phone.startswith(("+", "00"))
-    if not phone or any(char not in "0123456789 ()-." for char in phone.removeprefix("+")):
+def resolve_whatsapp_e164(phone: str) -> str:
+    raw = phone.strip()
+    international = raw.startswith(("+", "00"))
+    if not raw or any(char not in "0123456789 ()-." for char in raw.removeprefix("+")):
         raise HotelValidationError("Enter a valid WhatsApp mobile number.")
-    recipient = normalize_whatsapp_recipient(phone.removeprefix("00"))
+    recipient = normalize_whatsapp_recipient(raw.removeprefix("00"))
     if not international and len(recipient) == 11 and recipient.startswith("0"):
         recipient = recipient[1:]
     if not international and len(recipient) == 10:
@@ -163,4 +163,14 @@ def send_booking_bill_whatsapp(settings: Settings, property_id: str, bill: dict,
     minimum_length = 8 if international else 11
     if recipient.startswith("0") or not minimum_length <= len(recipient) <= 15:
         raise HotelValidationError("Enter a valid WhatsApp mobile number with its country code.")
-    return send_whatsapp_image(settings, f"+{recipient}", render_booking_bill_image(bill), property_id=property_id)
+    return f"+{recipient}"
+
+
+def send_booking_bill_whatsapp(settings: Settings, property_id: str, bill: dict, *, to: str | None = None) -> dict:
+    phone = (to if to is not None else bill["guestPhone"]).strip()
+    return send_whatsapp_image(
+        settings,
+        resolve_whatsapp_e164(phone),
+        render_booking_bill_image(bill),
+        property_id=property_id,
+    )
