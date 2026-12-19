@@ -46,7 +46,10 @@ def quote_invite_payment(
     check_in: str | None = None,
     check_out: str | None = None,
 ) -> dict[str, Any]:
+    from app.domains.hotel.services.guest_invite_offer import locked_guests_count
+
     invite, prop = _require_room_book_invite(db, token)
+    guests_count = locked_guests_count(invite, guests_count)
     total_inr, _room, nights = quote_invite_stay_total_inr(
         db, invite, guests_count=guests_count, check_in=check_in, check_out=check_out
     )

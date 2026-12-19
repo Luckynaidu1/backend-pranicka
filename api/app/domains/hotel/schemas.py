@@ -34,6 +34,10 @@ class GuestInviteBody(BaseModel):
     inviteKind: Optional[str] = "check_in"
     propertyId: Optional[str] = None
     token: Optional[str] = None
+    allotFromTime: Optional[str] = None
+    allotToTime: Optional[str] = None
+    lockedTotalInr: Optional[float] = None
+    guestsCount: Optional[int] = None
 
 
 class CompanionIdProofBody(BaseModel):
@@ -76,6 +80,11 @@ class ReceptionCheckInCompleteBody(BaseModel):
     checkOut: str
     guestsCount: int = Field(default=1, ge=1)
     advancePaid: float = 0
+    totalAmount: Optional[float] = None
+    discountAmount: float = 0
+    discountReason: Optional[str] = None
+    allotFromTime: Optional[str] = None
+    allotToTime: Optional[str] = None
     purposeOfVisit: Optional[str] = None
     specialRequests: Optional[str] = None
     existingBookingId: Optional[str] = None
@@ -350,6 +359,16 @@ class CategoryBody(BaseModel):
     externalId: Optional[str] = None
 
 
+class RoomPricingRulesBody(BaseModel):
+    singleGuestRate: float = Field(gt=0)
+    guestsIncluded: int = Field(default=2, ge=1, le=12)
+    extraGuestRatePerNight: float = Field(default=0, ge=0)
+    nightlyRatesByOccupancy: Optional[list[float]] = Field(default=None, min_length=1, max_length=12)
+    coolingType: str = Field(default="ac", pattern="^(ac|non_ac)$")
+    nonAcBookingUpgradePerNight: Optional[float] = Field(default=None, ge=0)
+    acBookingDowngradePerNight: Optional[float] = Field(default=None, ge=0)
+
+
 class RoomBody(BaseModel):
     number: str
     floor: int
@@ -361,6 +380,7 @@ class RoomBody(BaseModel):
     assignedStaffId: Optional[str] = None
     urgentCleaning: Optional[bool] = False
     notes: Optional[str] = None
+    pricingRules: Optional[RoomPricingRulesBody] = None
 
 
 class BookingBody(BaseModel):

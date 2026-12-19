@@ -343,6 +343,7 @@ class HotelGuestInvite(Base):
     booking_external_id: Mapped[Optional[str]] = mapped_column(String(64))
     guest_external_id: Mapped[Optional[str]] = mapped_column(String(64))
     intake_json: Mapped[Optional[str]] = mapped_column(Text)
+    offer_json: Mapped[Optional[str]] = mapped_column(Text)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
 
@@ -455,3 +456,22 @@ class HotelEmployee(Base):
     company: Mapped[Optional[str]] = mapped_column(String(160))
     permissions: Mapped[Any] = mapped_column(JSONB, default=list)
     status: Mapped[str] = mapped_column(String(16), default="active")
+
+
+class HotelActivityLog(Base):
+    __tablename__ = "hotel_activity_logs"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    organization_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
+    property_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("hotel_properties.id", ondelete="CASCADE"), nullable=False
+    )
+    actor_user_id: Mapped[Optional[str]] = mapped_column(String(64))
+    actor_name: Mapped[str] = mapped_column(String(160), nullable=False)
+    actor_role: Mapped[str] = mapped_column(String(64), nullable=False, default="")
+    action: Mapped[str] = mapped_column(String(64), nullable=False)
+    summary: Mapped[str] = mapped_column(Text, nullable=False)
+    entity_type: Mapped[Optional[str]] = mapped_column(String(32))
+    entity_id: Mapped[Optional[str]] = mapped_column(String(64))
+    details: Mapped[Any] = mapped_column(JSONB, nullable=False, default=dict)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())

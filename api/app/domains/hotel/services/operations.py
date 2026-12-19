@@ -22,6 +22,14 @@ from app.domains.hotel.services.check_in_intake import (
     merge_companion_lists,
 )
 from app.domains.hotel.services.id_proof import persist_guest_id_proof_to_s3, validate_guest_id_proof_document
+from app.domains.hotel.services.room_pricing import (
+    facilities_with_pricing,
+    merge_facilities_pricing,
+    pricing_rules_for_api,
+    pricing_rules_from_body,
+    room_meta_from_body,
+    split_facilities_and_pricing,
+)
 from app.infrastructure.storage.s3 import (
     decode_data_url,
     get_s3_object_bytes,
@@ -286,21 +294,7 @@ def get_hotel_operations_snapshot(db: Session, property: HotelProperty) -> dict:
             for c in categories
         ],
         "rooms": [
-            {
-                "id": r.external_id,
-                "hotelId": hotel_id,
-                "number": r.number,
-                "floor": r.floor,
-                "categoryId": cat_by_uuid.get(r.category_id, {}).external_id  # type: ignore[union-attr]
-                if cat_by_uuid.get(r.category_id)
-                else str(r.category_id),
-                "status": "available" if r.status == "reserved" else r.status,
-                "facilities": r.facilities or [],
-                "basePrice": _money(r.base_price),
-                "assignedStaffId": r.assigned_staff_id,
-                "urgentCleaning": r.urgent_cleaning,
-                "notes": r.notes,
-            }
+            _room_snapshot_row(r, hotel_id, cat_by_uuid)
             for r in rooms
         ],
         "guests": [
@@ -384,6 +378,42 @@ def create_hotel_room_category(db: Session, property: HotelProperty, body: Mappi
     }
 
 
+def _room_facilities_from_body(body: Mapping[str, Any]) -> list[Any]:
+    strings = [
+        str(item).strip()
+        for item in (body.get("facilities") or [])
+        if isinstance(item, str) and str(item).strip()
+    ]
+    return facilities_with_pricing(strings, pricing_rules_from_body(body), room_meta_from_body(body))
+
+
+def _room_snapshot_row(
+    row: HotelRoom, hotel_id: str, cat_by_uuid: Mapping[Any, Any]
+) -> dict[str, Any]:
+    amenities, pricing, meta = split_facilities_and_pricing(row.facilities)
+    category_external = (
+        cat_by_uuid.get(row.category_id).external_id  # type: ignore[union-attr]
+        if cat_by_uuid.get(row.category_id)
+        else str(row.category_id)
+    )
+    status = "available" if row.status == "reserved" else row.status
+    return {
+        "id": row.external_id,
+        "hotelId": hotel_id,
+        "number": row.number,
+        "floor": row.floor,
+        "floorLabel": meta.get("floorLabel"),
+        "categoryId": category_external,
+        "status": status,
+        "facilities": amenities,
+        "basePrice": _money(row.base_price),
+        "pricingRules": pricing_rules_for_api(pricing),
+        "assignedStaffId": row.assigned_staff_id,
+        "urgentCleaning": row.urgent_cleaning,
+        "notes": row.notes,
+    }
+
+
 def create_hotel_room(db: Session, property: HotelProperty, body: Mapping[str, Any]) -> dict:
     _cats, _, _, _, _, cat_by_ext, _, _, _, _, _ = _load_maps(db, property.id)
     category = cat_by_ext.get(body["categoryId"])
@@ -396,7 +426,7 @@ def create_hotel_room(db: Session, property: HotelProperty, body: Mapping[str, A
         number=_require_room_number(body["number"]),
         floor=int(body["floor"]),
         status=body.get("status", "available"),
-        facilities=body.get("facilities") or [],
+        facilities=_room_facilities_from_body(body),
         base_price=str(body["basePrice"]),
         assigned_staff_id=body.get("assignedStaffId"),
         urgent_cleaning=bool(body.get("urgentCleaning", False)),
@@ -409,15 +439,18 @@ def create_hotel_room(db: Session, property: HotelProperty, body: Mapping[str, A
 
 
 def _map_room(row: HotelRoom, hotel_id: str, category_external: str) -> dict:
+    amenities, pricing, meta = split_facilities_and_pricing(row.facilities)
     return {
         "id": row.external_id,
         "hotelId": hotel_id,
         "number": row.number,
         "floor": row.floor,
+        "floorLabel": meta.get("floorLabel"),
         "categoryId": category_external,
         "status": row.status,
-        "facilities": row.facilities or [],
+        "facilities": amenities,
         "basePrice": _money(row.base_price),
+        "pricingRules": pricing_rules_for_api(pricing),
         "assignedStaffId": row.assigned_staff_id,
         "urgentCleaning": row.urgent_cleaning,
         "notes": row.notes,
@@ -444,8 +477,22 @@ def update_hotel_room(
         existing.floor = int(body["floor"])
     if "status" in body:
         existing.status = body["status"]
-    if "facilities" in body:
-        existing.facilities = body["facilities"]
+    if "facilities" in body or "pricingRules" in body or "floorLabel" in body:
+        amenity_patch = None
+        if "facilities" in body:
+            amenity_patch = [
+                str(item).strip()
+                for item in (body.get("facilities") or [])
+                if isinstance(item, str) and str(item).strip()
+            ]
+        pricing_patch = pricing_rules_from_body(body) if "pricingRules" in body else None
+        meta_patch = room_meta_from_body(body) if "floorLabel" in body else None
+        existing.facilities = merge_facilities_pricing(
+            existing.facilities,
+            amenity_strings=amenity_patch,
+            pricing_rules=pricing_patch,
+            room_meta=meta_patch,
+        )
     if "basePrice" in body:
         existing.base_price = str(body["basePrice"])
     if "assignedStaffId" in body:
@@ -731,6 +778,11 @@ def patch_hotel_booking(
         booking.special_requests = body.get("specialRequests")
     if "purposeOfVisit" in body:
         booking.purpose_of_visit = body.get("purposeOfVisit")
+    if "totalAmount" in body and body.get("totalAmount") is not None:
+        total_val = _money(body.get("totalAmount"))
+        if total_val < 0:
+            raise HotelValidationError("totalAmount cannot be negative")
+        booking.total_amount = str(total_val)
     raw_companions = body.get("companionIdProofs")
     if isinstance(raw_companions, list):
         booking.companion_id_proofs = merge_companion_lists(
@@ -829,7 +881,7 @@ def complete_reception_check_in(
 
     existing_booking_id = str(body.get("existingBookingId") or "").strip() or None
     companion_raw = body.get("companionIdProofs")
-
+    discount_amt = max(0.0, _money(body.get("discountAmount")))
     if existing_booking_id:
         booking_row = _resolve_booking(db, property.id, existing_booking_id)
         if not booking_row:
@@ -839,6 +891,23 @@ def complete_reception_check_in(
             "specialRequests": body.get("specialRequests"),
             "purposeOfVisit": body.get("purposeOfVisit"),
         }
+        if discount_amt > 0:
+            if booking_row.reservation_id:
+                res_row = db.get(HotelReservation, booking_row.reservation_id)
+                if res_row:
+                    res_total = _money(res_row.total_amount)
+                    if discount_amt > res_total + 0.009:
+                        raise HotelValidationError("discountAmount exceeds reservation total")
+                    res_row.total_amount = str(max(0.0, res_total - discount_amt))
+                    res_row.discount_amount = str(_money(res_row.discount_amount) + discount_amt)
+                    db.add(res_row)
+            else:
+                booking_total = _money(booking_row.total_amount)
+                if discount_amt > booking_total + 0.009:
+                    raise HotelValidationError("discountAmount exceeds booking total")
+                patch["totalAmount"] = max(0.0, booking_total - discount_amt)
+        elif body.get("totalAmount") is not None:
+            patch["totalAmount"] = body.get("totalAmount")
         if body.get("checkOut"):
             patch["checkOut"] = body["checkOut"]
         if companion_raw:
@@ -857,6 +926,8 @@ def complete_reception_check_in(
         }
         if companion_raw:
             create_body["companionIdProofs"] = companion_raw
+        if body.get("totalAmount") is not None:
+            create_body["totalAmount"] = body.get("totalAmount")
         booking_dto = create_hotel_booking(db, property, create_body)
 
     booking_id = str(booking_dto["id"])
@@ -885,7 +956,9 @@ def _booking_row_dto(
         "id": booking.external_id,
         "hotelId": property.external_id,
         "guestId": guest.external_id,
+        "guestName": guest.full_name,
         "roomId": room.external_id,
+        "roomNumber": room.number,
         "checkIn": _iso_date(booking.check_in),
         "checkOut": _iso_date(booking.check_out),
         "guestsCount": booking.guests_count,
@@ -909,7 +982,9 @@ def _booking_dto(
         "id": booking.external_id,
         "hotelId": property.external_id,
         "guestId": guest.external_id,
+        "guestName": guest.full_name,
         "roomId": room.external_id,
+        "roomNumber": room.number,
         "checkIn": _iso_date(booking.check_in),
         "checkOut": _iso_date(booking.check_out),
         "guestsCount": booking.guests_count,

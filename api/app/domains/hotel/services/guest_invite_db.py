@@ -14,6 +14,7 @@ from sqlalchemy.orm import Session
 
 from app.db.models.hotel import HotelGuestInvite, HotelProperty, HotelRoom, HotelRoomCategory
 from app.domains.hotel.services.check_in_intake import intake_from_json
+from app.domains.hotel.services.guest_invite_offer import invite_offer_api_fields, offer_to_json
 
 _APP_ROOT = Path(__file__).resolve().parents[4]
 _LEGACY_INVITES_FILE = _APP_ROOT / "var" / "local" / "hotel-guest-invites.json"
@@ -43,6 +44,7 @@ def invite_to_api(row: HotelGuestInvite) -> dict[str, Any]:
         intake = intake_from_json(row.intake_json)
         if intake:
             payload["intake"] = intake
+    payload.update(invite_offer_api_fields(row))
     return payload
 
 
@@ -133,6 +135,7 @@ def create_invite(
     check_out: str,
     invite_kind: str,
     token: Optional[str],
+    offer_json: Optional[str] = None,
 ) -> dict[str, Any]:
     ensure_legacy_invite_import(db)
     token_value = (token or "").strip() or secrets.token_hex(16)
@@ -148,6 +151,10 @@ def create_invite(
             and existing.check_in == check_in_d
             and existing.check_out == check_out_d
         ):
+            if offer_json is not None:
+                existing.offer_json = offer_json or None
+                db.commit()
+                db.refresh(existing)
             return invite_to_api(existing)
         token_value = secrets.token_hex(16)
 
@@ -163,6 +170,7 @@ def create_invite(
             check_out=check_out_d,
             invite_kind=invite_kind or "check_in",
             status="awaiting_guest",
+            offer_json=offer_json or None,
         )
         db.add(row)
         try:
@@ -195,11 +203,17 @@ def public_invite_payload(db: Session, invite: HotelGuestInvite) -> dict[str, An
     if not located:
         return {"invite": invite_to_api(invite), "room": None, "property": None, "categoryName": None}
 
+    from app.domains.hotel.services.room_pricing import pricing_rules_for_api, split_facilities_and_pricing
+
     prop, room = located
     category_name: Optional[str] = None
+    category_external: Optional[str] = None
     if room.category_id:
         cat = db.get(HotelRoomCategory, room.category_id)
         category_name = cat.name if cat else None
+        category_external = cat.external_id if cat else None
+
+    amenities, pricing, _meta = split_facilities_and_pricing(room.facilities)
 
     return {
         "invite": invite_to_api(invite),
@@ -210,8 +224,10 @@ def public_invite_payload(db: Session, invite: HotelGuestInvite) -> dict[str, An
             "number": room.number,
             "floor": room.floor,
             "basePrice": float(room.base_price),
-            "categoryId": str(room.category_id) if room.category_id else None,
+            "categoryId": category_external,
             "categoryName": category_name,
+            "facilities": amenities,
+            "pricingRules": pricing_rules_for_api(pricing),
             "status": room.status,
         },
         "categoryName": category_name,

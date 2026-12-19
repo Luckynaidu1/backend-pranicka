@@ -54,6 +54,17 @@ def create_hotel_guest_invite(db: Session, organization_id: uuid.UUID, input: di
         raise ValueError("Room not found")
     prop, _room = located
 
+    from app.domains.hotel.services.guest_invite_offer import offer_to_json
+
+    offer = offer_to_json(
+        {
+            "allotFromTime": input.get("allotFromTime"),
+            "allotToTime": input.get("allotToTime"),
+            "lockedTotalInr": input.get("lockedTotalInr"),
+            "guestsCount": input.get("guestsCount"),
+        }
+    )
+
     return create_invite(
         db,
         organization_id,
@@ -64,6 +75,7 @@ def create_hotel_guest_invite(db: Session, organization_id: uuid.UUID, input: di
         check_out=str(input["checkOut"]),
         invite_kind=input.get("inviteKind") or "room_book",
         token=(input.get("token") or "").strip() or None,
+        offer_json=offer,
     )
 
 
@@ -101,11 +113,16 @@ def upload_guest_invite_id_proof(
 
 
 def submit_guest_check_in(db: Session, token: str, body: dict[str, Any]) -> dict[str, Any]:
+    from app.domains.hotel.services.guest_invite_offer import locked_guests_count
+
     invite = get_invite(db, token)
     if not invite or invite.invite_kind != "check_in":
         raise ValueError("Check-in invite not found")
     if invite.status in ("guest_submitted", "completed"):
         return {"status": invite.status, "guestId": invite.guest_external_id, "alreadySubmitted": True}
+
+    guests_count = int(body.get("guestsCount") or body.get("memberCount") or 1)
+    locked_guests_count(invite, guests_count)
 
     prop = ops.resolve_property_for_org(db, invite.organization_id, invite.property_external_id)
     if not prop:
@@ -228,12 +245,21 @@ def complete_guest_book_via_invite(db: Session, token: str, body: dict[str, Any]
 
     phone = str(body["phone"])
     email = (body.get("email") or "").strip() or f"{''.join(c for c in phone if c.isdigit())}@guest.local"
+    id_proof_type = str(body.get("idProofType") or "Aadhaar").strip()
+    id_proof_number = str(body.get("idProofNumber") or "").strip()
+    if not id_proof_number:
+        raise HotelValidationError("Aadhaar or ID number is required.")
+    if id_proof_type.lower() == "aadhaar":
+        digits = "".join(c for c in id_proof_number if c.isdigit())
+        if len(digits) != 12:
+            raise HotelValidationError("Enter a valid 12-digit Aadhaar number.")
+
     guest_payload = {
         "fullName": body["fullName"],
         "email": email,
         "phone": phone,
-        "idProofType": body.get("idProofType") or "",
-        "idProofNumber": body.get("idProofNumber") or "",
+        "idProofType": id_proof_type,
+        "idProofNumber": id_proof_number,
         "address": body.get("address") or "",
         "idProofDocumentName": body.get("idProofDocumentName"),
         "idProofDocumentDataUrl": body.get("idProofDocumentDataUrl"),
@@ -242,8 +268,18 @@ def complete_guest_book_via_invite(db: Session, token: str, body: dict[str, Any]
     }
     validate_guest_id_proof_document(guest_payload, required=False)
     guest = ops.upsert_hotel_guest(db, prop, guest_payload)
-    check_in = str(body.get("checkIn") or invite.check_in.isoformat())
-    check_out = str(body.get("checkOut") or invite.check_out.isoformat())
+    from app.domains.hotel.services.guest_invite_offer import enforce_invite_stay_dates, locked_guests_count
+    from app.domains.hotel.services.guest_invite_pricing import quote_invite_stay_total_inr
+
+    check_in, check_out = enforce_invite_stay_dates(
+        invite,
+        check_in=str(body.get("checkIn") or ""),
+        check_out=str(body.get("checkOut") or ""),
+    )
+    guests_count = locked_guests_count(invite, int(body.get("guestsCount") or 1))
+    total_amount, _room, _nights = quote_invite_stay_total_inr(
+        db, invite, guests_count=guests_count, check_in=check_in, check_out=check_out
+    )
     booking = ops.create_hotel_booking(
         db,
         prop,
@@ -252,10 +288,11 @@ def complete_guest_book_via_invite(db: Session, token: str, body: dict[str, Any]
             "roomId": invite.room_external_id,
             "checkIn": check_in,
             "checkOut": check_out,
-            "guestsCount": body.get("guestsCount", 1),
+            "guestsCount": guests_count,
             "advancePaid": advance,
             "purposeOfVisit": body.get("purposeOfVisit"),
             "specialRequests": body.get("specialRequests"),
+            **({"totalAmount": total_amount} if total_amount is not None else {}),
         },
     )
     complete_invite(db, invite, booking["id"])
