@@ -23,6 +23,8 @@ from app.core.config import Settings
 from app.domains.hotel.services.reservation_advance import online_advance_paise_from_body
 from app.domains.hotel.services.reservation_bills import try_send_reservation_confirmation_whatsapp
 from app.domains.hotel.services.reservation_whatsapp import embed_bill_whatsapp_in_notes
+from app.domains.hotel.services.room_pricing import split_facilities_and_pricing
+from app.domains.hotel.services.stay_allotment import parse_allotment_times_from_special_requests
 from app.domains.hotel.services.operations import (
     ACTIVE_BOOKING,
     _iso_date,
@@ -92,6 +94,7 @@ def _overlapping_bookings_by_room(
     ).all()
     by_room: dict[uuid.UUID, list[dict[str, Any]]] = {}
     for booking, guest in hits:
+        allot_from, allot_to = parse_allotment_times_from_special_requests(booking.special_requests)
         by_room.setdefault(booking.room_id, []).append(
             {
                 "bookingId": booking.external_id,
@@ -100,6 +103,8 @@ def _overlapping_bookings_by_room(
                 "checkIn": _iso_date(booking.check_in),
                 "checkOut": _iso_date(booking.check_out),
                 "status": booking.status,
+                "allotFromTime": allot_from,
+                "allotToTime": allot_to,
             }
         )
     return by_room
@@ -169,6 +174,7 @@ def list_room_availability(
         elif maintenance:
             status_reason = room.status
 
+        amenities, _, _ = split_facilities_and_pricing(room.facilities)
         rows.append(
             {
                 "id": room.external_id,
@@ -181,7 +187,7 @@ def list_room_availability(
                 "pricePerNight": _money(room.base_price),
                 "nights": nights,
                 "lineSubtotal": _line_subtotal(room, nights, 1),
-                "facilities": room.facilities if isinstance(room.facilities, list) else [],
+                "facilities": amenities,
                 "roomStatus": room.status,
                 "available": available,
                 "unavailableReason": status_reason,

@@ -34,6 +34,16 @@ from app.domains.hotel.services.guest_invites import (
     submit_guest_check_in,
     upload_guest_invite_id_proof,
 )
+from app.domains.hotel.services.hotel_activity_log import (
+    list_hotel_activity_logs,
+    summary_for_booking_create,
+    summary_for_booking_patch,
+    summary_for_guest_invite,
+    summary_for_guest_upsert,
+    summary_for_room_create,
+    summary_for_room_patch,
+    write_hotel_activity,
+)
 from app.domains.hotel.services.food_menu import (
     create_menu_category,
     create_menu_menu_category,
@@ -149,6 +159,8 @@ from app.domains.hotel.schemas import (
 
 router = APIRouter(tags=["hotel"])
 public_router = APIRouter(tags=["hotel-public"])
+
+logger = logging.getLogger(__name__)
 
 
 def _org_id(auth: AuthContext) -> uuid.UUID:
@@ -360,9 +372,27 @@ def guest_invite_create(
 ) -> dict:
     forbid_viewer_mutations(auth)
     try:
-        return create_hotel_guest_invite(db, _org_id(auth), body.model_dump())
+        invite = create_hotel_guest_invite(db, _org_id(auth), body.model_dump())
     except RuntimeError as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
+    prop_ext = str(invite.get("propertyId") or body.propertyId or "").strip()
+    if prop_ext:
+        try:
+            prop = ops.resolve_property_for_org(db, _org_id(auth), prop_ext)
+            if prop:
+                write_hotel_activity(
+                    db,
+                    auth=auth,
+                    property_row=prop,
+                    action="guest_invite.create",
+                    summary=summary_for_guest_invite(invite, body.model_dump()),
+                    entity_type="guest_invite",
+                    entity_id=str(invite.get("token") or ""),
+                    details={"roomId": invite.get("roomId"), "phone": body.phone},
+                )
+        except Exception:
+            logger.exception("activity log guest invite")
+    return invite
 
 
 @public_router.get("/guest-invites/{token}")
@@ -1335,6 +1365,17 @@ def property_snapshot(
     return ops.get_hotel_operations_snapshot(db, prop)
 
 
+@router.get("/properties/{property_id}/activity-log")
+def property_activity_log(
+    property_id: str,
+    limit: int = Query(100, ge=1, le=200),
+    db: Session = Depends(get_db),
+    auth: AuthContext = Depends(require_hotel_auth),
+) -> dict:
+    prop = _property_or_404(db, auth, property_id)
+    return {"entries": list_hotel_activity_logs(db, prop, limit=limit)}
+
+
 @router.get("/properties/{property_id}/screens/{screen_id}")
 def property_screen(
     property_id: str,
@@ -1396,10 +1437,20 @@ def room_create(
     forbid_viewer_mutations(auth)
     prop = _property_or_404(db, auth, property_id)
     try:
-        return ops.create_hotel_room(db, prop, body.model_dump())
+        row = ops.create_hotel_room(db, prop, body.model_dump())
     except Exception as exc:
         _handle(exc)
-    raise AssertionError("unreachable")
+        raise AssertionError("unreachable") from exc
+    write_hotel_activity(
+        db,
+        auth=auth,
+        property_row=prop,
+        action="room.create",
+        summary=summary_for_room_create(row),
+        entity_type="room",
+        entity_id=str(row.get("id") or ""),
+    )
+    return row
 
 
 @router.patch("/properties/{property_id}/rooms/{room_id}")
@@ -1419,6 +1470,16 @@ def room_patch(
         raise
     if not row:
         raise HTTPException(status_code=404, detail="Room not found")
+    write_hotel_activity(
+        db,
+        auth=auth,
+        property_row=prop,
+        action="room.update",
+        summary=summary_for_room_patch(body, row),
+        entity_type="room",
+        entity_id=room_id,
+        details={k: body[k] for k in body if k in ("basePrice", "status", "pricingRules", "number")},
+    )
     return row
 
 
@@ -1438,6 +1499,15 @@ def room_delete(
         raise
     if not ok:
         raise HTTPException(status_code=404, detail="Room not found")
+    write_hotel_activity(
+        db,
+        auth=auth,
+        property_row=prop,
+        action="room.delete",
+        summary=f"Removed room {room_id}",
+        entity_type="room",
+        entity_id=room_id,
+    )
     return {"ok": True}
 
 
@@ -1451,10 +1521,20 @@ def guest_upsert(
     forbid_viewer_mutations(auth)
     prop = _property_or_404(db, auth, property_id)
     try:
-        return ops.upsert_hotel_guest(db, prop, body.model_dump(exclude_none=False))
+        guest = ops.upsert_hotel_guest(db, prop, body.model_dump(exclude_none=False))
     except Exception as exc:
         _handle(exc)
-    raise AssertionError("unreachable")
+        raise AssertionError("unreachable") from exc
+    write_hotel_activity(
+        db,
+        auth=auth,
+        property_row=prop,
+        action="guest.upsert",
+        summary=summary_for_guest_upsert(guest),
+        entity_type="guest",
+        entity_id=str(guest.get("id") or ""),
+    )
+    return guest
 
 
 @router.get("/properties/{property_id}/guests/{guest_id}/id-proof-view")
@@ -1611,10 +1691,22 @@ def reservation_create(
     forbid_viewer_mutations(auth)
     prop = _property_or_404(db, auth, property_id)
     try:
-        return res_svc.create_hotel_reservation(db, prop, body.model_dump(), settings=settings)
+        result = res_svc.create_hotel_reservation(db, prop, body.model_dump(), settings=settings)
     except Exception as exc:
         _handle(exc)
-    raise AssertionError("unreachable")
+        raise AssertionError("unreachable") from exc
+    res_id = str(result.get("id") or result.get("reservationId") or "")
+    guest = result.get("guestName") or (body.model_dump().get("guest") or {}).get("fullName") or "Guest"
+    write_hotel_activity(
+        db,
+        auth=auth,
+        property_row=prop,
+        action="reservation.create",
+        summary=f"Reservation for {guest}" + (f" ({res_id})" if res_id else ""),
+        entity_type="reservation",
+        entity_id=res_id or None,
+    )
+    return result
 
 
 @router.get("/properties/{property_id}/reservations/{reservation_id}")
@@ -1732,6 +1824,18 @@ async def reception_check_in_complete(
         _handle(exc)
         raise
     booking_external_id = str(result["booking"]["id"])
+    booking = result.get("booking") or {}
+    guest_name = (result.get("guest") or {}).get("fullName") or booking.get("guestName") or "Guest"
+    room_ref = booking.get("roomNumber") or booking.get("roomId") or "—"
+    write_hotel_activity(
+        db,
+        auth=auth,
+        property_row=prop,
+        action="reception.check_in",
+        summary=f"Checked in {guest_name} · room {room_ref}",
+        entity_type="booking",
+        entity_id=booking_external_id,
+    )
     background_tasks.add_task(_background_notify_check_in, prop.id, booking_external_id)
     return {**result, "ownerWhatsapp": {"queued": True}}
 
@@ -1746,10 +1850,20 @@ def booking_create(
     forbid_viewer_mutations(auth)
     prop = _property_or_404(db, auth, property_id)
     try:
-        return ops.create_hotel_booking(db, prop, body.model_dump())
+        booking = ops.create_hotel_booking(db, prop, body.model_dump())
     except Exception as exc:
         _handle(exc)
-    raise AssertionError("unreachable")
+        raise AssertionError("unreachable") from exc
+    write_hotel_activity(
+        db,
+        auth=auth,
+        property_row=prop,
+        action="booking.create",
+        summary=summary_for_booking_create(booking),
+        entity_type="booking",
+        entity_id=str(booking.get("id") or ""),
+    )
+    return booking
 
 
 @router.patch("/properties/{property_id}/bookings/{booking_id}")
@@ -1762,11 +1876,23 @@ def booking_patch(
 ) -> dict:
     forbid_viewer_mutations(auth)
     prop = _property_or_404(db, auth, property_id)
+    patch_body = body.model_dump(exclude_unset=True)
     try:
-        return ops.patch_hotel_booking(db, prop, booking_id, body.model_dump(exclude_unset=True))
+        booking = ops.patch_hotel_booking(db, prop, booking_id, patch_body)
     except Exception as exc:
         _handle(exc)
-    raise AssertionError("unreachable")
+        raise AssertionError("unreachable") from exc
+    write_hotel_activity(
+        db,
+        auth=auth,
+        property_row=prop,
+        action="booking.update",
+        summary=summary_for_booking_patch(patch_body, booking),
+        entity_type="booking",
+        entity_id=booking_id,
+        details=patch_body,
+    )
+    return booking
 
 
 @router.post("/properties/{property_id}/bookings/{booking_id}/check-in")
@@ -1786,6 +1912,15 @@ def booking_check_in(
         raise
     if not ok:
         raise HTTPException(status_code=404, detail="Booking not found")
+    write_hotel_activity(
+        db,
+        auth=auth,
+        property_row=prop,
+        action="booking.check_in",
+        summary=f"Checked in booking {booking_id}",
+        entity_type="booking",
+        entity_id=booking_id,
+    )
     owner_whatsapp = notify_booking_stay_event(db, settings, prop, booking_id, "check_in")
     return {"ok": True, "ownerWhatsapp": owner_whatsapp}
 
@@ -1817,6 +1952,16 @@ def booking_extend(
         booking_id,
         "stay_extended",
         previous_check_out=previous_out,
+    )
+    write_hotel_activity(
+        db,
+        auth=auth,
+        property_row=prop,
+        action="booking.extend",
+        summary=f"Extended stay for booking {booking_id} (+{body.extraNights} night(s))",
+        entity_type="booking",
+        entity_id=booking_id,
+        details={"extraNights": body.extraNights},
     )
     return {"booking": booking_dto, "ownerWhatsapp": owner_whatsapp}
 
@@ -1855,6 +2000,15 @@ def booking_check_out(
         raise HTTPException(status_code=404, detail="Booking not found")
     guest_bill_whatsapp = _send_checkout_bill(db, settings, prop, booking_id)
     owner_whatsapp = notify_booking_stay_event(db, settings, prop, booking_id, "check_out")
+    write_hotel_activity(
+        db,
+        auth=auth,
+        property_row=prop,
+        action="booking.check_out",
+        summary=f"Checked out booking {booking_id}",
+        entity_type="booking",
+        entity_id=booking_id,
+    )
     return {"ok": True, "guestBillWhatsapp": guest_bill_whatsapp, "ownerWhatsapp": owner_whatsapp}
 
 
@@ -1996,9 +2150,16 @@ def booking_cancel(
         raise
     if not ok:
         raise HTTPException(status_code=404, detail="Booking not found")
+    write_hotel_activity(
+        db,
+        auth=auth,
+        property_row=prop,
+        action="booking.cancel",
+        summary=f"Cancelled booking {booking_id}",
+        entity_type="booking",
+        entity_id=booking_id,
+    )
     return {"ok": True}
-
-
 
 
 @router.post("/properties/{property_id}/payments")
@@ -2010,11 +2171,23 @@ def payment_create(
 ) -> dict:
     forbid_viewer_mutations(auth)
     prop = _property_or_404(db, auth, property_id)
+    payload = body.model_dump()
     try:
-        return ops.create_hotel_payment(db, prop, body.model_dump())
+        payment = ops.create_hotel_payment(db, prop, payload)
     except Exception as exc:
         _handle(exc)
-    raise AssertionError("unreachable")
+        raise AssertionError("unreachable") from exc
+    amt = payload.get("amount")
+    write_hotel_activity(
+        db,
+        auth=auth,
+        property_row=prop,
+        action="payment.create",
+        summary=f"Recorded payment{f' ₹{amt}' if amt is not None else ''} for booking {payload.get('bookingId') or '—'}",
+        entity_type="payment",
+        entity_id=str(payment.get("id") or ""),
+    )
+    return payment
 
 
 @router.post("/properties/{property_id}/razorpay/create-order")
