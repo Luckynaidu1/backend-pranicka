@@ -6,9 +6,10 @@ from datetime import date, datetime, time, timedelta, timezone
 from zoneinfo import ZoneInfo
 from typing import Any, Mapping, Optional
 
-from sqlalchemy import String, and_, cast, delete, func, select, text
+from sqlalchemy import String, and_, cast, delete, func, or_, select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
+from sqlalchemy.sql.elements import ColumnElement
 
 from app.domains.hotel.services.errors import HotelConflictError, HotelNotFoundError, HotelValidationError
 from app.domains.hotel.services.owner_notify_store import (
@@ -20,8 +21,15 @@ from app.domains.hotel.services.check_in_intake import (
     companion_proofs_for_client,
     companion_proofs_from_json,
     merge_companion_lists,
+    store_reception_id_documents,
 )
-from app.domains.hotel.services.id_proof import persist_guest_id_proof_to_s3, validate_guest_id_proof_document
+from app.domains.hotel.services.id_proof import (
+    has_id_proof_upload_payload,
+    id_proof_for_side,
+    persist_guest_id_proof_to_s3,
+    stored_id_proof_for_side,
+    validate_guest_id_proof_document,
+)
 from app.domains.hotel.services.room_pricing import (
     facilities_with_pricing,
     merge_facilities_pricing,
@@ -105,6 +113,18 @@ def _nights(check_in: str, check_out: str) -> int:
     a = datetime.fromisoformat(f"{check_in[:10]}T12:00:00")
     b = datetime.fromisoformat(f"{check_out[:10]}T12:00:00")
     return max(1, int((b - a).total_seconds() // 86400))
+
+
+def booking_dates_overlap(check_in: date, check_out: date) -> ColumnElement[bool]:
+    # An active same-day stay holds the room on its arrival date.
+    end = check_out if check_out > check_in else check_in + timedelta(days=1)
+    return and_(
+        HotelBooking.check_in < end,
+        or_(
+            HotelBooking.check_out > check_in,
+            and_(HotelBooking.check_in == check_in, HotelBooking.check_out == check_in),
+        ),
+    )
 
 
 def list_hotel_properties(db: Session, organization_id: uuid.UUID) -> list[dict]:
@@ -298,20 +318,7 @@ def get_hotel_operations_snapshot(db: Session, property: HotelProperty) -> dict:
             for r in rooms
         ],
         "guests": [
-            {
-                "id": g.external_id,
-                "hotelId": hotel_id,
-                "fullName": g.full_name,
-                "email": g.email,
-                "phone": g.phone,
-                "idProofType": g.id_proof_type,
-                "idProofNumber": g.id_proof_number,
-                "address": g.address,
-                "idProofDocumentName": g.id_proof_document_name,
-                "idProofDocumentDataUrl": resolve_document_url_for_client(g.id_proof_document_data_url),
-                "idProofDocumentMimeType": g.id_proof_document_mime_type,
-                "createdAt": _iso_date(g.created_at),
-            }
+            _map_guest(g, hotel_id)
             for g in guests
         ],
         "bookings": [
@@ -537,14 +544,33 @@ def _apply_guest_payload_to_row(existing: HotelGuest, payload: Mapping[str, Any]
         existing.id_proof_document_data_url = payload.get("idProofDocumentDataUrl")
     if "idProofDocumentMimeType" in payload:
         existing.id_proof_document_mime_type = payload.get("idProofDocumentMimeType")
+    if payload.get("idProofDocumentBackDataUrl"):
+        existing.id_proof_document_back_name = payload.get("idProofDocumentBackName")
+        existing.id_proof_document_back_data_url = payload["idProofDocumentBackDataUrl"]
+        existing.id_proof_document_back_mime_type = payload.get("idProofDocumentBackMimeType")
 
 
-def upsert_hotel_guest(db: Session, property: HotelProperty, body: Mapping[str, Any]) -> dict:
+def upsert_hotel_guest(
+    db: Session,
+    property: HotelProperty,
+    body: Mapping[str, Any],
+    *,
+    resolve_document_urls: bool = True,
+) -> dict:
     today = date.today()
     payload = dict(body)
     validate_guest_id_proof_document(payload, required=False)
     guest_ref = str(payload.get("id") or "").strip() or None
+    back_doc = id_proof_for_side(payload, back=True)
+    validate_guest_id_proof_document(back_doc, required=False)
     persist_guest_id_proof_to_s3(payload, property_external_id=property.external_id, guest_external_id=guest_ref)
+    if has_id_proof_upload_payload(back_doc):
+        persist_guest_id_proof_to_s3(
+            back_doc,
+            property_external_id=property.external_id,
+            guest_external_id=f"{guest_ref}-back" if guest_ref else None,
+        )
+        payload.update(stored_id_proof_for_side(back_doc, back=True))
     if payload.get("id"):
         guest_key = str(payload["id"])
         existing = db.scalars(
@@ -559,7 +585,7 @@ def upsert_hotel_guest(db: Session, property: HotelProperty, body: Mapping[str, 
             _apply_guest_payload_to_row(existing, payload)
             db.commit()
             db.refresh(existing)
-            return _map_guest(existing, property.external_id)
+            return _map_guest(existing, property.external_id, resolve_document_urls=resolve_document_urls)
     row = HotelGuest(
         property_id=property.id,
         external_id=str(payload.get("id") or "").strip() or new_external_id("g"),
@@ -572,15 +598,23 @@ def upsert_hotel_guest(db: Session, property: HotelProperty, body: Mapping[str, 
         id_proof_document_name=payload.get("idProofDocumentName"),
         id_proof_document_data_url=payload.get("idProofDocumentDataUrl"),
         id_proof_document_mime_type=payload.get("idProofDocumentMimeType"),
+        id_proof_document_back_name=payload.get("idProofDocumentBackName"),
+        id_proof_document_back_data_url=payload.get("idProofDocumentBackDataUrl"),
+        id_proof_document_back_mime_type=payload.get("idProofDocumentBackMimeType"),
         created_at=today,
     )
     db.add(row)
     db.commit()
     db.refresh(row)
-    return _map_guest(row, property.external_id)
+    return _map_guest(row, property.external_id, resolve_document_urls=resolve_document_urls)
 
 
-def _map_guest(row: HotelGuest, hotel_id: str) -> dict:
+def _map_guest(row: HotelGuest, hotel_id: str, *, resolve_document_urls: bool = True) -> dict:
+    front_url = row.id_proof_document_data_url
+    back_url = row.id_proof_document_back_data_url
+    if resolve_document_urls:
+        front_url = resolve_document_url_for_client(front_url)
+        back_url = resolve_document_url_for_client(back_url)
     return {
         "id": row.external_id,
         "hotelId": hotel_id,
@@ -591,8 +625,11 @@ def _map_guest(row: HotelGuest, hotel_id: str) -> dict:
         "idProofNumber": row.id_proof_number,
         "address": row.address,
         "idProofDocumentName": row.id_proof_document_name,
-        "idProofDocumentDataUrl": resolve_document_url_for_client(row.id_proof_document_data_url),
+        "idProofDocumentDataUrl": front_url,
         "idProofDocumentMimeType": row.id_proof_document_mime_type,
+        "idProofDocumentBackName": row.id_proof_document_back_name,
+        "idProofDocumentBackDataUrl": back_url,
+        "idProofDocumentBackMimeType": row.id_proof_document_back_mime_type,
         "createdAt": _iso_date(row.created_at),
     }
 
@@ -682,22 +719,25 @@ def _resolve_booking(
     return None
 
 
-def create_hotel_booking(db: Session, property: HotelProperty, body: Mapping[str, Any]) -> dict:
+def create_hotel_booking(
+    db: Session, property: HotelProperty, body: Mapping[str, Any], *, allow_same_day: bool = False
+) -> dict:
     guest = _resolve_guest(db, property.id, str(body["guestId"]))
     room = _resolve_room(db, property.id, str(body["roomId"]))
     if not guest:
         raise HotelNotFoundError("Guest not found")
     if not room:
         raise HotelNotFoundError("Room not found")
-    if str(body["checkOut"]) <= str(body["checkIn"]):
+    check_in_date = date.fromisoformat(str(body["checkIn"])[:10])
+    check_out_date = date.fromisoformat(str(body["checkOut"])[:10])
+    if check_out_date < check_in_date or (check_out_date == check_in_date and not allow_same_day):
         raise HotelValidationError("checkOut must be after checkIn")
+
+    db.refresh(room, with_for_update=True)
 
     category = db.get(HotelRoomCategory, room.category_id)
     if category and int(body.get("guestsCount", 1)) > category.max_guests:
         raise HotelValidationError(f"guestsCount exceeds category limit ({category.max_guests})")
-
-    check_in_date = date.fromisoformat(str(body["checkIn"])[:10])
-    check_out_date = date.fromisoformat(str(body["checkOut"])[:10])
 
     nights = _nights(str(body["checkIn"]), str(body["checkOut"]))
     total = body.get("totalAmount")
@@ -711,8 +751,7 @@ def create_hotel_booking(db: Session, property: HotelProperty, body: Mapping[str
                 HotelBooking.property_id == property.id,
                 HotelBooking.room_id == room.id,
                 HotelBooking.status.in_(ACTIVE_BOOKING),
-                HotelBooking.check_in < check_out_date,
-                HotelBooking.check_out > check_in_date,
+                booking_dates_overlap(check_in_date, check_out_date),
             )
         )
     ).first()
@@ -757,7 +796,12 @@ def create_hotel_booking(db: Session, property: HotelProperty, body: Mapping[str
 
 
 def patch_hotel_booking(
-    db: Session, property: HotelProperty, booking_external_id: str, body: Mapping[str, Any]
+    db: Session,
+    property: HotelProperty,
+    booking_external_id: str,
+    body: Mapping[str, Any],
+    *,
+    allow_same_day: bool = False,
 ) -> dict:
     booking = _resolve_booking(db, property.id, booking_external_id)
     if not booking:
@@ -771,8 +815,23 @@ def patch_hotel_booking(
         booking.guests_count = int(body["guestsCount"])
     if body.get("checkOut"):
         check_out_date = date.fromisoformat(str(body["checkOut"])[:10])
-        if check_out_date <= booking.check_in:
+        if check_out_date < booking.check_in:
             raise HotelValidationError("checkOut must be after checkIn")
+        if check_out_date == booking.check_in and check_out_date != booking.check_out:
+            if not allow_same_day:
+                raise HotelValidationError("checkOut must be after checkIn")
+            db.refresh(room, with_for_update=True)
+            overlap = db.scalars(
+                select(HotelBooking.id).where(
+                    HotelBooking.property_id == property.id,
+                    HotelBooking.room_id == booking.room_id,
+                    HotelBooking.id != booking.id,
+                    HotelBooking.status.in_(ACTIVE_BOOKING),
+                    booking_dates_overlap(booking.check_in, check_out_date),
+                )
+            ).first()
+            if overlap:
+                raise HotelConflictError("Room already has a booking for these dates")
         booking.check_out = check_out_date
     if "specialRequests" in body:
         booking.special_requests = body.get("specialRequests")
@@ -804,83 +863,52 @@ def complete_reception_check_in(
     multipart_id_uploads: Optional[list[Mapping[str, Any]]] = None,
 ) -> dict:
     """Upsert guest, create or update booking, and check in — one transactional flow for reception."""
-    from app.domains.hotel.services.id_proof import store_id_proof_binary_upload
-
     body = dict(body)
+    check_in = date.fromisoformat(str(body["checkIn"])[:10])
+    check_out = date.fromisoformat(str(body["checkOut"])[:10])
+    if check_out < check_in:
+        raise HotelValidationError("checkOut cannot be before checkIn")
+    same_day = check_out == check_in
+    if same_day:
+        try:
+            from_time = datetime.strptime(str(body.get("allotFromTime")), "%H:%M").time()
+            to_time = datetime.strptime(str(body.get("allotToTime")), "%H:%M").time()
+        except ValueError as exc:
+            raise HotelValidationError("Enter valid check-in and check-out times for a same-day stay") from exc
+        if to_time <= from_time:
+            raise HotelValidationError("For a same-day stay, choose a check-out time after check-in")
+
     guest_payload = dict(body.get("guest") or {})
-    validate_guest_id_proof_document(guest_payload, required=False)
+    companion_raw = [dict(row) for row in body.get("companionIdProofs") or []]
+    if len(companion_raw) != int(body.get("guestsCount") or 1) - 1 or any(
+        not str(row.get("fullName") or "").strip() for row in companion_raw
+    ):
+        raise HotelValidationError("Enter details for every guest in the party")
+
     guest_ref = str(guest_payload.get("id") or "").strip() or None
+    if guest_ref and any(
+        str(guest_payload.get(key) or "").startswith(("http://", "https://"))
+        for key in ("idProofDocumentDataUrl", "idProofDocumentBackDataUrl")
+    ):
+        existing_guest = _resolve_guest(db, property.id, guest_ref)
+        if existing_guest is not None and existing_guest.property_id == property.id:
+            for key, stored_url in (
+                ("idProofDocumentDataUrl", existing_guest.id_proof_document_data_url),
+                ("idProofDocumentBackDataUrl", existing_guest.id_proof_document_back_data_url),
+            ):
+                if stored_url and str(guest_payload.get(key) or "").startswith(("http://", "https://")):
+                    guest_payload[key] = stored_url
 
-    if multipart_id_uploads:
-        from concurrent.futures import ThreadPoolExecutor, as_completed
-
-        companion_raw: list[dict[str, Any]] = [
-            dict(row) for row in (body.get("companionIdProofs") or []) if isinstance(row, dict)
-        ]
-        guest_external_id = guest_ref or new_external_id("g")
-        if not guest_ref:
-            guest_payload["id"] = guest_external_id
-
-        prop_ext = property.external_id
-
-        def _upload_slot(upload: Mapping[str, Any]) -> tuple[str, Optional[int], dict[str, str]]:
-            role = str(upload.get("role") or "")
-            payload_bytes = upload.get("payload")
-            if not isinstance(payload_bytes, (bytes, bytearray)) or len(payload_bytes) == 0:
-                raise ValueError("empty_upload")
-            file_name = str(upload.get("fileName") or "id-document")
-            content_type = str(upload.get("contentType") or "application/octet-stream")
-            guest_ext = guest_external_id
-            member_index: Optional[int] = None
-            if role == "member":
-                member_index = int(upload.get("memberIndex") or 0)
-                guest_ext = f"{guest_external_id}-m{member_index + 2}"
-            stored = store_id_proof_binary_upload(
-                property_external_id=prop_ext,
-                guest_external_id=guest_ext,
-                file_name=file_name,
-                content_type=content_type,
-                payload=bytes(payload_bytes),
-                presign_view_url=False,
-            )
-            return role, member_index, stored
-
-        workers = min(4, max(1, len(multipart_id_uploads)))
-        with ThreadPoolExecutor(max_workers=workers) as pool:
-            futures = [pool.submit(_upload_slot, upload) for upload in multipart_id_uploads]
-            for future in as_completed(futures):
-                try:
-                    role, member_index, stored = future.result()
-                except ValueError:
-                    continue
-                if role == "primary":
-                    guest_payload["idProofDocumentName"] = stored["idProofDocumentName"]
-                    guest_payload["idProofDocumentMimeType"] = stored["idProofDocumentMimeType"]
-                    guest_payload["idProofDocumentDataUrl"] = stored["idProofDocumentDataUrl"]
-                    guest_payload.pop("idProofDocumentBase64", None)
-                elif role == "member" and member_index is not None:
-                    while len(companion_raw) <= member_index:
-                        companion_raw.append({"fullName": "", "idProofType": ""})
-                    companion_raw[member_index] = {
-                        **companion_raw[member_index],
-                        "idProofDocumentName": stored["idProofDocumentName"],
-                        "idProofDocumentMimeType": stored["idProofDocumentMimeType"],
-                        "idProofDocumentDataUrl": stored["idProofDocumentDataUrl"],
-                    }
-
-        guest_payload["id"] = guest_external_id
-        guest = upsert_hotel_guest(db, property, guest_payload)
-        body["guest"] = guest_payload
-        if companion_raw:
-            body["companionIdProofs"] = companion_raw
-    else:
-        persist_guest_id_proof_to_s3(
-            guest_payload, property_external_id=property.external_id, guest_external_id=guest_ref
-        )
-        guest = upsert_hotel_guest(db, property, guest_payload)
-
+    guest_payload["id"] = guest_ref or new_external_id("g")
+    store_reception_id_documents(
+        guest_payload,
+        companion_raw,
+        multipart_id_uploads or [],
+        property_external_id=property.external_id,
+        guest_external_id=guest_payload["id"],
+    )
+    guest = upsert_hotel_guest(db, property, guest_payload)
     existing_booking_id = str(body.get("existingBookingId") or "").strip() or None
-    companion_raw = body.get("companionIdProofs")
     discount_amt = max(0.0, _money(body.get("discountAmount")))
     if existing_booking_id:
         booking_row = _resolve_booking(db, property.id, existing_booking_id)
@@ -912,7 +940,7 @@ def complete_reception_check_in(
             patch["checkOut"] = body["checkOut"]
         if companion_raw:
             patch["companionIdProofs"] = companion_raw
-        booking_dto = patch_hotel_booking(db, property, existing_booking_id, patch)
+        booking_dto = patch_hotel_booking(db, property, existing_booking_id, patch, allow_same_day=same_day)
     else:
         create_body: dict[str, Any] = {
             "guestId": guest["id"],
@@ -928,7 +956,7 @@ def complete_reception_check_in(
             create_body["companionIdProofs"] = companion_raw
         if body.get("totalAmount") is not None:
             create_body["totalAmount"] = body.get("totalAmount")
-        booking_dto = create_hotel_booking(db, property, create_body)
+        booking_dto = create_hotel_booking(db, property, create_body, allow_same_day=same_day)
 
     booking_id = str(booking_dto["id"])
     if booking_dto.get("status") == "checked_in":
@@ -1025,8 +1053,7 @@ def extend_hotel_booking(
                 HotelBooking.room_id == booking.room_id,
                 HotelBooking.id != booking.id,
                 HotelBooking.status.in_(ACTIVE_BOOKING),
-                HotelBooking.check_in < new_out_date,
-                HotelBooking.check_out > booking.check_in,
+                booking_dates_overlap(booking.check_in, new_out_date),
             )
         )
     ).first()

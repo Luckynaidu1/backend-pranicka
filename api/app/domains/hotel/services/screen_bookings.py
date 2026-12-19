@@ -5,9 +5,9 @@ from typing import Any
 from app.infrastructure.storage.s3 import resolve_document_url_for_client
 
 
-def _guest_id_proof_view_url(guest: dict) -> str | None:
+def _guest_id_proof_view_url(guest: dict, key: str = "idProofDocumentDataUrl") -> str | None:
     """HTTPS presign for the screen payload; omit huge data: URLs."""
-    raw = guest.get("idProofDocumentDataUrl")
+    raw = guest.get(key)
     if not raw or not isinstance(raw, str):
         return None
     if raw.startswith("data:"):
@@ -21,6 +21,17 @@ def _guest_id_proof_view_url(guest: dict) -> str | None:
             return None
         return None
     return raw
+
+
+def _back_id_proof_fields(row: dict) -> dict:
+    fields = {}
+    for key in ("idProofDocumentBackName", "idProofDocumentBackMimeType"):
+        if row.get(key):
+            fields[key] = row[key]
+    view_url = _guest_id_proof_view_url(row, "idProofDocumentBackDataUrl")
+    if view_url:
+        fields["idProofDocumentBackDataUrl"] = view_url
+    return fields
 
 
 def _map_bookings_screen_guest(guest: dict) -> dict:
@@ -37,6 +48,7 @@ def _map_bookings_screen_guest(guest: dict) -> dict:
         "email": guest.get("email") or "",
         "idProofType": guest.get("idProofType") or "",
         "idProofNumber": guest.get("idProofNumber") or "",
+        **_back_id_proof_fields(guest),
     }
     if has_doc:
         row["hasIdProofDocument"] = True
@@ -64,6 +76,7 @@ def _map_companion_id_proof(row: dict) -> dict:
         "fullName": row.get("fullName") or "",
         "idProofType": row.get("idProofType") or "",
         "relation": row.get("relation") or "",
+        **_back_id_proof_fields(row),
     }
     name = row.get("idProofDocumentName")
     mime = row.get("idProofDocumentMimeType")

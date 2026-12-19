@@ -18,7 +18,7 @@ from app.db.models.hotel import (
     HotelRoomCategory,
 )
 from app.domains.hotel.services.errors import HotelConflictError, HotelNotFoundError, HotelValidationError
-from app.domains.hotel.services.id_proof import validate_guest_id_proof_document
+from app.domains.hotel.services.id_proof import validate_guest_identity_documents
 from app.core.config import Settings
 from app.domains.hotel.services.reservation_advance import online_advance_paise_from_body
 from app.domains.hotel.services.reservation_bills import try_send_reservation_confirmation_whatsapp
@@ -32,6 +32,7 @@ from app.domains.hotel.services.operations import (
     _nights,
     _resolve_guest,
     _resolve_room,
+    booking_dates_overlap,
     new_external_id,
     upsert_hotel_guest,
     _map_guest,
@@ -64,8 +65,7 @@ def _room_has_overlap(
                 HotelBooking.property_id == property_id,
                 HotelBooking.room_id == room_id,
                 HotelBooking.status.in_(ACTIVE_BOOKING),
-                HotelBooking.check_in < check_out,
-                HotelBooking.check_out > check_in,
+                booking_dates_overlap(check_in, check_out),
             )
         )
     ).first()
@@ -86,8 +86,7 @@ def _overlapping_bookings_by_room(
             and_(
                 HotelBooking.property_id == property_id,
                 HotelBooking.status.in_(ACTIVE_BOOKING),
-                HotelBooking.check_in < check_out,
-                HotelBooking.check_out > check_in,
+                booking_dates_overlap(check_in, check_out),
             )
         )
         .order_by(HotelBooking.check_in)
@@ -114,10 +113,7 @@ def _guest_from_body(
     db: Session,
     property: HotelProperty,
     guest_body: Mapping[str, Any],
-    *,
-    require_id_document: bool = False,
 ) -> HotelGuest:
-    validate_guest_id_proof_document(guest_body, required=require_id_document)
     saved = upsert_hotel_guest(db, property, dict(guest_body))
     guest = _resolve_guest(db, property.id, saved["id"])
     if not guest:
@@ -345,10 +341,17 @@ def create_hotel_reservation(
         raise HotelValidationError("Primary guest details are required")
 
     use_primary_all = bool(body.get("usePrimaryGuestForAllRooms", True))
+    validate_guest_identity_documents(primary_guest_body, "the primary guest", require_document=True)
+    for line in room_lines:
+        room_guest_body = line.get("guest")
+        if room_guest_body and str(room_guest_body.get("fullName", "")).strip():
+            validate_guest_identity_documents(room_guest_body, "the room guest", require_document=True)
+        elif not use_primary_all:
+            raise HotelValidationError("Enter guest details for each selected room")
 
     db.execute(text("SELECT pg_advisory_xact_lock(hashtext(:pid))"), {"pid": f"res:{property.id}"})
 
-    primary_guest = _guest_from_body(db, property, primary_guest_body, require_id_document=True)
+    primary_guest = _guest_from_body(db, property, primary_guest_body)
 
     resolved_rooms: list[tuple[Mapping[str, Any], HotelRoom, HotelRoomCategory | None]] = []
     subtotal = 0.0
@@ -420,7 +423,7 @@ def create_hotel_reservation(
         guests_count = adults + children
         guest_body = line.get("guest")
         if guest_body and str(guest_body.get("fullName", "")).strip():
-            room_guest = _guest_from_body(db, property, guest_body, require_id_document=True)
+            room_guest = _guest_from_body(db, property, guest_body)
         elif use_primary_all:
             room_guest = primary_guest
         else:

@@ -59,6 +59,23 @@ def _document_reference_from_body(body: Mapping[str, Any]) -> Optional[str]:
     return None
 
 
+_ID_PROOF_FIELDS = ("Name", "DataUrl", "MimeType", "Base64")
+
+
+def id_proof_for_side(body: Mapping[str, Any], *, back: bool) -> dict[str, Any]:
+    prefix = "idProofDocumentBack" if back else "idProofDocument"
+    return {f"idProofDocument{field}": body.get(f"{prefix}{field}") for field in _ID_PROOF_FIELDS}
+
+
+def stored_id_proof_for_side(body: Mapping[str, Any], *, back: bool) -> dict[str, Any]:
+    prefix = "idProofDocumentBack" if back else "idProofDocument"
+    return {
+        f"{prefix}{field}": value
+        for field in ("Name", "DataUrl", "MimeType")
+        if (value := body.get(f"idProofDocument{field}"))
+    }
+
+
 def has_id_proof_upload_payload(body: Mapping[str, Any]) -> bool:
     if _raw_base64_from_body(body):
         return True
@@ -138,6 +155,27 @@ def validate_guest_id_proof_document(body: Mapping[str, Any], *, required: bool 
 
     if not str(body.get("idProofDocumentName") or "").strip():
         raise HotelValidationError("ID document file name is required")
+
+
+def validate_guest_identity_documents(
+    body: Mapping[str, Any],
+    guest_label: str,
+    *,
+    uploaded_sides: tuple[bool, ...] = (),
+    require_document: bool = False,
+) -> None:
+    aadhaar = str(body.get("idProofType") or "").strip().casefold() == "aadhaar"
+    for back in (False, True) if aadhaar else (False,):
+        if back in uploaded_sides:
+            continue
+        doc = id_proof_for_side(body, back=back)
+        if aadhaar and not has_id_proof_upload_payload(doc):
+            side = "back" if back else "front"
+            raise HotelValidationError(f"Upload Aadhaar {side} for {guest_label}")
+        validate_guest_id_proof_document(
+            {**doc, "idProofNumber": body.get("idProofNumber")},
+            required=require_document and not back,
+        )
 
 
 def _store_id_document_locally(body: MutableMapping[str, Any], payload: bytes, content_type: str) -> None:
