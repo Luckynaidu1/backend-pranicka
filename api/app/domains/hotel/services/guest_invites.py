@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import json
 import uuid
-from typing import Any, Optional
+from typing import Any, Mapping, Optional
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -29,7 +29,7 @@ from app.domains.hotel.services.check_in_intake import (
 from app.domains.hotel.services.errors import HotelValidationError
 from app.domains.hotel.services.id_proof import (
     store_id_proof_binary_upload,
-    validate_guest_id_proof_document,
+    validate_guest_identity_documents,
 )
 from app.domains.payments.services.guest_invite_payments import find_verified_invite_payment
 
@@ -112,6 +112,19 @@ def upload_guest_invite_id_proof(
     )
 
 
+def _validate_invite_guest_documents(
+    guest: dict[str, Any], body: dict[str, Any], guests_count: int
+) -> list[Mapping[str, Any]]:
+    companions = companion_rows_from_body(body)
+    if len(companions) != guests_count - 1 or any(
+        not str(member.get("fullName") or "").strip() for member in companions
+    ):
+        raise HotelValidationError("Enter details for every guest in the party")
+    for index, member in enumerate([guest, *companions], start=1):
+        validate_guest_identity_documents(member, f"guest {index}")
+    return companions
+
+
 def submit_guest_check_in(db: Session, token: str, body: dict[str, Any]) -> dict[str, Any]:
     from app.domains.hotel.services.guest_invite_offer import locked_guests_count
 
@@ -135,19 +148,16 @@ def submit_guest_check_in(db: Session, token: str, body: dict[str, Any]) -> dict
         "idProofType": str(body.get("idProofType") or "").strip(),
         "idProofNumber": str(body.get("idProofNumber") or "").strip(),
         "address": str(body.get("address") or "").strip(),
-        "idProofDocumentName": body.get("idProofDocumentName"),
-        "idProofDocumentDataUrl": body.get("idProofDocumentDataUrl"),
-        "idProofDocumentBase64": body.get("idProofDocumentBase64"),
-        "idProofDocumentMimeType": body.get("idProofDocumentMimeType"),
+        **{key: value for key, value in body.items() if key.startswith("idProofDocument")},
     }
-    validate_guest_id_proof_document(guest_payload, required=False)
-    guest = ops.upsert_hotel_guest(db, prop, guest_payload)
+    members = _validate_invite_guest_documents(guest_payload, body, guests_count)
+    guest = ops.upsert_hotel_guest(db, prop, guest_payload, resolve_document_urls=False)
     companions = persist_companion_member_documents(
-        companion_rows_from_body(body),
+        members,
         property_external_id=prop.external_id,
         guest_external_id=str(guest["id"]),
     )
-    intake_snapshot = build_intake_snapshot(body, companions=companions)
+    intake_snapshot = build_intake_snapshot({**body, **guest}, companions=companions)
     invite.guest_external_id = guest["id"]
     invite.intake_json = json.dumps(intake_snapshot, ensure_ascii=False)
     invite.status = "guest_submitted"
@@ -261,13 +271,8 @@ def complete_guest_book_via_invite(db: Session, token: str, body: dict[str, Any]
         "idProofType": id_proof_type,
         "idProofNumber": id_proof_number,
         "address": body.get("address") or "",
-        "idProofDocumentName": body.get("idProofDocumentName"),
-        "idProofDocumentDataUrl": body.get("idProofDocumentDataUrl"),
-        "idProofDocumentBase64": body.get("idProofDocumentBase64"),
-        "idProofDocumentMimeType": body.get("idProofDocumentMimeType"),
+        **{key: value for key, value in body.items() if key.startswith("idProofDocument")},
     }
-    validate_guest_id_proof_document(guest_payload, required=False)
-    guest = ops.upsert_hotel_guest(db, prop, guest_payload)
     from app.domains.hotel.services.guest_invite_offer import enforce_invite_stay_dates, locked_guests_count
     from app.domains.hotel.services.guest_invite_pricing import quote_invite_stay_total_inr
 
@@ -277,9 +282,11 @@ def complete_guest_book_via_invite(db: Session, token: str, body: dict[str, Any]
         check_out=str(body.get("checkOut") or ""),
     )
     guests_count = locked_guests_count(invite, int(body.get("guestsCount") or 1))
+    companions = _validate_invite_guest_documents(guest_payload, body, guests_count)
     total_amount, _room, _nights = quote_invite_stay_total_inr(
         db, invite, guests_count=guests_count, check_in=check_in, check_out=check_out
     )
+    guest = ops.upsert_hotel_guest(db, prop, guest_payload)
     booking = ops.create_hotel_booking(
         db,
         prop,
@@ -292,6 +299,7 @@ def complete_guest_book_via_invite(db: Session, token: str, body: dict[str, Any]
             "advancePaid": advance,
             "purposeOfVisit": body.get("purposeOfVisit"),
             "specialRequests": body.get("specialRequests"),
+            "companionIdProofs": companions,
             **({"totalAmount": total_amount} if total_amount is not None else {}),
         },
     )

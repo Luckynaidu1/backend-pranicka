@@ -2,12 +2,18 @@
 from __future__ import annotations
 
 import json
-from typing import Any, Mapping, MutableMapping, Optional
+from concurrent.futures import ThreadPoolExecutor
+from typing import Any, Mapping, Optional
 
+from app.domains.hotel.services.errors import HotelValidationError
 from app.domains.hotel.services.id_proof import (
     has_id_proof_upload_payload,
+    id_proof_for_side,
     persist_guest_id_proof_to_s3,
+    store_id_proof_binary_upload,
+    stored_id_proof_for_side,
     validate_guest_id_proof_document,
+    validate_guest_identity_documents,
 )
 from app.infrastructure.storage.s3 import is_s3_document_ref, resolve_document_url_for_client
 
@@ -33,9 +39,10 @@ def companion_proofs_for_client(raw: Optional[str]) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
     for row in companion_proofs_from_json(raw):
         mapped = dict(row)
-        url = mapped.get("idProofDocumentDataUrl")
-        if url and isinstance(url, str):
-            mapped["idProofDocumentDataUrl"] = resolve_document_url_for_client(url)
+        for key in ("idProofDocumentDataUrl", "idProofDocumentBackDataUrl"):
+            url = mapped.get(key)
+            if isinstance(url, str) and url:
+                mapped[key] = resolve_document_url_for_client(url)
         rows.append(mapped)
     return rows
 
@@ -66,39 +73,38 @@ def persist_companion_member_documents(
             "idProofType": str(member.get("idProofType") or "").strip(),
             "relation": str(member.get("relation") or "").strip(),
         }
-        doc_payload: MutableMapping[str, Any] = {
-            "idProofDocumentName": member.get("idProofDocumentName"),
-            "idProofDocumentDataUrl": member.get("idProofDocumentDataUrl"),
-            "idProofDocumentBase64": member.get("idProofDocumentBase64"),
-            "idProofDocumentMimeType": member.get("idProofDocumentMimeType"),
-        }
-        if has_id_proof_upload_payload(doc_payload):
+        for back in (False, True):
+            doc_payload = id_proof_for_side(member, back=back)
+            if not has_id_proof_upload_payload(doc_payload):
+                continue
             validate_guest_id_proof_document(doc_payload, required=False)
+            guest_ref = f"{guest_external_id}-m{idx + 2}"
             persist_guest_id_proof_to_s3(
                 doc_payload,
                 property_external_id=property_external_id,
-                guest_external_id=f"{guest_external_id}-m{idx + 2}",
+                guest_external_id=f"{guest_ref}-back" if back else guest_ref,
             )
-            if doc_payload.get("idProofDocumentName"):
-                row["idProofDocumentName"] = doc_payload.get("idProofDocumentName")
-            if doc_payload.get("idProofDocumentDataUrl"):
-                row["idProofDocumentDataUrl"] = doc_payload.get("idProofDocumentDataUrl")
-            if doc_payload.get("idProofDocumentMimeType"):
-                row["idProofDocumentMimeType"] = doc_payload.get("idProofDocumentMimeType")
+            row.update(stored_id_proof_for_side(doc_payload, back=back))
         stored.append(row)
     return stored
 
 
+def _intake_document_fields(body: Mapping[str, Any]) -> dict[str, Any]:
+    fields: dict[str, Any] = {}
+    for back in (False, True):
+        document = id_proof_for_side(body, back=back)
+        if not document["idProofDocumentDataUrl"]:
+            continue
+        key = "idProofDocumentBack" if back else "idProofDocument"
+        fields[key] = {
+            "fileName": document["idProofDocumentName"] or "id-document",
+            "dataUrl": document["idProofDocumentDataUrl"],
+            "mimeType": document["idProofDocumentMimeType"] or "application/octet-stream",
+        }
+    return fields
+
+
 def build_intake_snapshot(body: Mapping[str, Any], *, companions: list[dict[str, Any]]) -> dict[str, Any]:
-    primary_doc: dict[str, Any] = {}
-    for key in (
-        "idProofDocumentName",
-        "idProofDocumentDataUrl",
-        "idProofDocumentMimeType",
-    ):
-        val = body.get(key)
-        if val:
-            primary_doc[key] = val
     primary_guest: dict[str, Any] = {
         "fullName": str(body.get("fullName") or "").strip(),
         "phone": str(body.get("phone") or "").strip(),
@@ -107,12 +113,7 @@ def build_intake_snapshot(body: Mapping[str, Any], *, companions: list[dict[str,
         "idProofNumber": str(body.get("idProofNumber") or "").strip(),
         "address": str(body.get("address") or "").strip(),
     }
-    if primary_doc:
-        primary_guest["idProofDocument"] = {
-            "fileName": primary_doc.get("idProofDocumentName") or "id-document",
-            "dataUrl": primary_doc.get("idProofDocumentDataUrl") or "",
-            "mimeType": primary_doc.get("idProofDocumentMimeType") or "application/octet-stream",
-        }
+    primary_guest.update(_intake_document_fields(body))
     members_out: list[dict[str, Any]] = []
     for m in companions:
         entry: dict[str, Any] = {
@@ -121,12 +122,7 @@ def build_intake_snapshot(body: Mapping[str, Any], *, companions: list[dict[str,
             "idProofNumber": "",
             "relation": m.get("relation") or "",
         }
-        if m.get("idProofDocumentDataUrl") or m.get("idProofDocumentName"):
-            entry["idProofDocument"] = {
-                "fileName": m.get("idProofDocumentName") or "id-document",
-                "dataUrl": m.get("idProofDocumentDataUrl") or "",
-                "mimeType": m.get("idProofDocumentMimeType") or "application/octet-stream",
-            }
+        entry.update(_intake_document_fields(m))
         members_out.append(entry)
     guests_count = int(body.get("guestsCount") or 1)
     return {
@@ -166,14 +162,13 @@ def encode_companion_proofs_from_body(
 def _companion_rows_json_ready(members: list[Mapping[str, Any]]) -> bool:
     """True when companion docs are already on S3 (or absent) — skip re-upload."""
     for member in members:
-        b64 = member.get("idProofDocumentBase64")
-        if isinstance(b64, str) and b64.strip():
-            return False
-        ref = member.get("idProofDocumentDataUrl")
-        if isinstance(ref, str) and ref.strip():
-            if ref.startswith("data:"):
+        for back in (False, True):
+            doc = id_proof_for_side(member, back=back)
+            b64 = doc["idProofDocumentBase64"]
+            if isinstance(b64, str) and b64.strip():
                 return False
-            if not is_s3_document_ref(ref):
+            ref = doc["idProofDocumentDataUrl"]
+            if isinstance(ref, str) and ref.strip() and not is_s3_document_ref(ref):
                 return False
     return True
 
@@ -189,10 +184,8 @@ def _serialize_companion_rows(members: list[Mapping[str, Any]]) -> list[dict[str
             "idProofType": str(member.get("idProofType") or "").strip(),
             "relation": str(member.get("relation") or "").strip(),
         }
-        for key in ("idProofDocumentName", "idProofDocumentDataUrl", "idProofDocumentMimeType"):
-            val = member.get(key)
-            if val:
-                row[key] = val
+        for back in (False, True):
+            row.update(stored_id_proof_for_side(id_proof_for_side(member, back=back), back=back))
         rows.append(row)
     return rows
 
@@ -216,3 +209,62 @@ def merge_companion_lists(
     if not stored:
         return None
     return companion_proofs_to_json(stored)
+
+
+def store_reception_id_documents(
+    guest: dict[str, Any],
+    companions: list[dict[str, Any]],
+    uploads: list[Mapping[str, Any]],
+    *,
+    property_external_id: str,
+    guest_external_id: str,
+) -> None:
+    """Validate the party's ID documents before writing distinct upload slots."""
+    by_slot: dict[tuple[int, bool], Mapping[str, Any]] = {}
+    for upload in uploads:
+        role = upload.get("role")
+        if role in ("primary", "primary_back"):
+            guest_index = 0
+        elif role in ("member", "member_back"):
+            member_index = upload.get("memberIndex")
+            if type(member_index) is not int or not 0 <= member_index < len(companions):
+                raise HotelValidationError("Invalid companion ID document slot")
+            guest_index = member_index + 1
+        else:
+            raise HotelValidationError("Invalid ID document slot")
+        slot = (guest_index, role in ("primary_back", "member_back"))
+        if slot in by_slot:
+            raise HotelValidationError("An ID document side was uploaded more than once")
+        if not isinstance(upload.get("payload"), bytes) or not upload["payload"]:
+            raise HotelValidationError("Upload a non-empty ID document")
+        by_slot[slot] = upload
+
+    guests = [guest, *companions]
+    for guest_index, row in enumerate(guests):
+        validate_guest_identity_documents(
+            row,
+            f"guest {guest_index + 1}",
+            uploaded_sides=tuple(back for back in (False, True) if (guest_index, back) in by_slot),
+        )
+
+    if not by_slot:
+        return
+
+    def upload_slot(slot: tuple[int, bool]) -> dict[str, str]:
+        guest_index, back = slot
+        upload = by_slot[slot]
+        guest_ref = f"{guest_external_id}-m{guest_index + 1}" if guest_index else guest_external_id
+        return store_id_proof_binary_upload(
+            property_external_id=property_external_id,
+            guest_external_id=f"{guest_ref}-back" if back else guest_ref,
+            file_name=str(upload.get("fileName") or "id-document"),
+            content_type=str(upload.get("contentType") or "application/octet-stream"),
+            payload=upload["payload"],
+            presign_view_url=False,
+        )
+
+    with ThreadPoolExecutor(max_workers=min(4, len(by_slot))) as pool:
+        for (guest_index, back), stored in zip(by_slot, pool.map(upload_slot, by_slot)):
+            row = guests[guest_index]
+            row.update(stored_id_proof_for_side(stored, back=back))
+            row.pop("idProofDocumentBackBase64" if back else "idProofDocumentBase64", None)

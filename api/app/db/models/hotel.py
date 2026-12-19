@@ -117,6 +117,9 @@ class HotelGuest(Base):
     id_proof_document_name: Mapped[Optional[str]] = mapped_column(String(255))
     id_proof_document_data_url: Mapped[Optional[str]] = mapped_column(Text)
     id_proof_document_mime_type: Mapped[Optional[str]] = mapped_column(String(128))
+    id_proof_document_back_name: Mapped[Optional[str]] = mapped_column(String(255))
+    id_proof_document_back_data_url: Mapped[Optional[str]] = mapped_column(Text)
+    id_proof_document_back_mime_type: Mapped[Optional[str]] = mapped_column(String(128))
     created_at: Mapped[date] = mapped_column(Date, nullable=False)
 
 

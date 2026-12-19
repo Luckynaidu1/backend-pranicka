@@ -40,7 +40,14 @@ class GuestInviteBody(BaseModel):
     guestsCount: Optional[int] = None
 
 
-class CompanionIdProofBody(BaseModel):
+class BackIdProofBody(BaseModel):
+    idProofDocumentBackName: Optional[str] = None
+    idProofDocumentBackDataUrl: Optional[str] = None
+    idProofDocumentBackBase64: Optional[str] = None
+    idProofDocumentBackMimeType: Optional[str] = None
+
+
+class CompanionIdProofBody(BackIdProofBody):
     fullName: str = Field(min_length=1, max_length=160)
     idProofType: Optional[str] = ""
     relation: Optional[str] = ""
@@ -50,7 +57,7 @@ class CompanionIdProofBody(BaseModel):
     idProofDocumentMimeType: Optional[str] = None
 
 
-class GuestCheckInSubmissionBody(BaseModel):
+class GuestCheckInSubmissionBody(BackIdProofBody):
     fullName: str = Field(min_length=1, max_length=160)
     phone: str = Field(min_length=1, max_length=32)
     email: Optional[str] = ""
@@ -211,7 +218,7 @@ class FoodMenuEntryBody(BaseModel):
     item: Optional[FoodMenuEntryItemBody] = None
 
 
-class GuestBookCompleteBody(BaseModel):
+class GuestBookCompleteBody(BackIdProofBody):
     fullName: str
     phone: str
     email: Optional[str] = ""
@@ -223,6 +230,7 @@ class GuestBookCompleteBody(BaseModel):
     idProofDocumentBase64: Optional[str] = None
     idProofDocumentMimeType: Optional[str] = None
     guestsCount: int = 1
+    members: Optional[list[CompanionIdProofBody]] = None
     advancePaid: float = 0
     purposeOfVisit: Optional[str] = None
     specialRequests: Optional[str] = None
@@ -257,7 +265,7 @@ class GuestInviteRazorpayCreateOrderBody(BaseModel):
     receipt: Optional[str] = None
 
 
-class GuestUpsertBody(BaseModel):
+class GuestUpsertBody(BackIdProofBody):
     id: Optional[str] = None
     fullName: str
     email: Optional[str] = ""
@@ -416,7 +424,7 @@ class MaintenanceBody(BaseModel):
     note: str
 
 
-class ReservationGuestBody(BaseModel):
+class ReservationGuestBody(BackIdProofBody):
     fullName: str
     phone: str = ""
     email: Optional[str] = ""
